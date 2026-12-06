@@ -155,6 +155,11 @@ fun HomeScreen(
     artworkMotion: Boolean = true,
     /** The Replay year story's button beside the wordmark, or null for none. See [ReplayYearButton]. */
     replayYear: ReplayYearBadge? = null,
+    /** Lets Android match the measured wordmark during the cold-boot handoff. */
+    logoModifier: Modifier = Modifier,
+    replayYearModifier: Modifier = Modifier,
+    /** Applied to the feed rows, not the logo's measured landing slot. */
+    feedEntranceModifier: Modifier = Modifier,
 ) {
     // Top Picks' pictures and motion wait for the feed — see LocalArtworkImages.
     val feedReady = state !is UiState.Loading
@@ -187,7 +192,7 @@ fun HomeScreen(
             },
         ) {
             if (title != null) {
-                item { HomeTitle(title, replayYear) }
+                item { HomeTitle(title, replayYear, logoModifier, replayYearModifier) }
             }
             if (!signedIn && onSignIn != null) {
                 item {
@@ -195,7 +200,7 @@ fun HomeScreen(
                     // recomposes the banner alone.
                     SignInBanner(
                         onSignIn = onSignIn,
-                        modifier = Modifier.padding(bottom = 8.dp),
+                        modifier = feedEntranceModifier.padding(bottom = 8.dp),
                         motion = LocalArtworkMotion.current && !listState.isScrollInProgress,
                     )
                 }
@@ -208,24 +213,30 @@ fun HomeScreen(
                             listenerName = listenerName,
                             onClick = onTopPickClick,
                             onLongPress = onTopPickLongPress,
+                            modifier = feedEntranceModifier,
                         )
                     }
-                    topPicks == null && topPicksLoading -> topPicksSkeleton()
+                    topPicks == null && topPicksLoading -> topPicksSkeleton(feedEntranceModifier)
                 }
             }
             when (state) {
                 is UiState.Loading -> {
                     if (recentlyPlayedLoading) {
-                        recentlyPlayedSkeleton()
+                        recentlyPlayedSkeleton(feedEntranceModifier)
                     }
-                    feedSkeleton()
+                    feedSkeleton(modifier = feedEntranceModifier)
                 }
                 is UiState.Error -> item {
-                    MessageState(state.message, actionLabel = stringResource(Res.string.retry), onAction = onRetry)
+                    MessageState(
+                        state.message,
+                        modifier = feedEntranceModifier,
+                        actionLabel = stringResource(Res.string.retry),
+                        onAction = onRetry,
+                    )
                 }
                 is UiState.Success -> {
                     if (recentlyPlayedLoading) {
-                        recentlyPlayedSkeleton()
+                        recentlyPlayedSkeleton(feedEntranceModifier)
                     }
                     itemsIndexedShelves(
                         shelves = state.data,
@@ -235,8 +246,9 @@ fun HomeScreen(
                         onItemLongPress = onItemLongPress,
                         currentSong = currentSong,
                         isPlaying = isPlaying,
+                        modifier = feedEntranceModifier,
                     )
-                    if (loadingMore) feedMoreSkeleton()
+                    if (loadingMore) feedMoreSkeleton(feedEntranceModifier)
                 }
             }
         }
@@ -274,11 +286,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
     isPlaying: Boolean,
     onMoodClick: ((TopPickMood, String) -> Unit)? = null,
     onMoodsShowAll: () -> Unit = {},
+    modifier: Modifier = Modifier,
 ) {
     shelves.forEachIndexed { index, shelf ->
         // Find Your Mood follows the lead shelf, as on Apple Music's Home.
         if (index == 1 && onMoodClick != null) {
-            item(key = "find-your-mood") { FindYourMoodShelf(onMoodClick, onMoodsShowAll) }
+            item(key = "find-your-mood") { FindYourMoodShelf(onMoodClick, onMoodsShowAll, modifier) }
         }
         item(key = shelf.title + index) {
             val openItem: (ShelfItem) -> Unit = { item -> onItemClick(item, shelf.title) }
@@ -293,6 +306,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
                     onItemLongPress = onItemLongPress,
                     currentSong = currentSong,
                     isPlaying = isPlaying,
+                    modifier = modifier,
                 )
             } else {
                 Shelf(
@@ -301,6 +315,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
                     onItemLongPress = onItemLongPress,
                     currentSong = currentSong,
                     isPlaying = isPlaying,
+                    modifier = modifier,
                 )
             }
         }
@@ -315,8 +330,9 @@ private fun RecentShelf(
     onItemLongPress: ((ShelfItem) -> Unit)?,
     currentSong: Song?,
     isPlaying: Boolean,
+    modifier: Modifier = Modifier,
 ) {
-    Column(Modifier.padding(bottom = 26.dp)) {
+    Column(modifier.padding(bottom = 26.dp)) {
         RecentSectionHeader(title = localizeShelfTitle(shelf.title), subtitle = localizeShelfSubtitle(shelf.subtitle))
         val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
         BoxWithConstraints {
@@ -461,7 +477,9 @@ fun CompactTrackRow(
 @Composable
 private fun HomeTitle(
     title: String,
-    replayYear: ReplayYearBadge? = null,
+    replayYear: ReplayYearBadge?,
+    logoModifier: Modifier,
+    replayYearModifier: Modifier,
     modifier: Modifier = Modifier,
 ) {
     val style = MaterialTheme.typography.displayLarge
@@ -480,11 +498,12 @@ private fun HomeTitle(
                 tint = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier
                     .height(logoHeight)
-                    .aspectRatio(LOGO_ASPECT),
+                    .aspectRatio(LOGO_ASPECT)
+                    .then(logoModifier),
             )
             if (replayYear != null) {
                 Spacer(Modifier.width(14.dp))
-                ReplayYearButton(replayYear, height = logoHeight * 0.68f)
+                ReplayYearButton(replayYear, height = logoHeight * 0.68f, modifier = replayYearModifier)
             }
         }
         // "Listen now" is hidden for now; the wordmark above stays.
@@ -735,8 +754,9 @@ internal fun Shelf(
     leadingCard: (@Composable () -> Unit)? = null,
     currentSong: Song? = null,
     isPlaying: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
-    Column(Modifier.padding(bottom = 26.dp)) {
+    Column(modifier.padding(bottom = 26.dp)) {
         SectionHeader(shelf.title, shelf.subtitle)
         val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
         ShelfRow(
