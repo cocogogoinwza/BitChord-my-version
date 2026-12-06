@@ -371,6 +371,9 @@ import com.music.bitchord.ui.screens.LibraryScreen
 import com.music.bitchord.ui.screens.MoodGenrePlaylistsScreen
 import com.music.bitchord.ui.screens.SearchScreen
 import com.music.bitchord.data.settings.SongSort
+import com.music.bitchord.ui.launch.ColdBootLogoGate
+import com.music.bitchord.ui.launch.ColdBootLogoOverlay
+import com.music.bitchord.ui.launch.coldBootLogoTarget
 import com.music.bitchord.ui.onboarding.OnboardingScreen
 import com.music.bitchord.ui.replay.ReplayScreen
 import com.music.bitchord.ui.replay.cards
@@ -427,15 +430,20 @@ internal fun inPageOrder(shown: List<String>, page: List<String>): Boolean {
 
 
 class MainActivity : AppCompatActivity() {
+    private companion object {
+        val coldBootLogoGate = ColdBootLogoGate()
+    }
+
+    private var launchLogoPending by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Claim before Compose or saved-state restoration can start the animation.
+        launchLogoPending = coldBootLogoGate.claim() && !AppSettings.reduceAnimation.value
         // Before the composition, so a cold launch from a widget's artwork has
         // the request already standing by the time BitChordApp first reads it.
-        PlayerDeepLink.consume(intent)
-        JamInviteLink.consume(intent)
-        // Likewise for a link tapped or shared from another app — see [MusicLink].
-        MusicLink.consume(intent)
+        consumeLaunchIntent(intent)
         setContent {
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
             val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
@@ -492,6 +500,8 @@ class MainActivity : AppCompatActivity() {
                         windowWidth = maxWidth,
                         windowHeight = maxHeight,
                         appBackdrop = appBackdrop,
+                        launchLogoPending = launchLogoPending,
+                        dismissLaunchLogo = { launchLogoPending = false },
                     )
                 }
                 }
@@ -540,9 +550,20 @@ class MainActivity : AppCompatActivity() {
         // Replaces what getIntent() returns, so the extra this consumes is the
         // one that just arrived and not the one the task was started with.
         setIntent(intent)
-        PlayerDeepLink.consume(intent)
-        JamInviteLink.consume(intent)
-        MusicLink.consume(intent)
+        consumeLaunchIntent(intent)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        launchLogoPending = false
+    }
+
+    private fun consumeLaunchIntent(intent: Intent?) {
+        val playerRequested = PlayerDeepLink.consume(intent)
+        val jamRequested = JamInviteLink.consume(intent)
+        val musicRequested = MusicLink.consume(intent)
+        // Explicit destinations take precedence over the ordinary launch transition.
+        if (playerRequested || jamRequested || musicRequested) launchLogoPending = false
     }
 }
 
@@ -562,6 +583,8 @@ private fun BitChordApp(
      */
     windowHeight: Dp,
     appBackdrop: LayerBackdrop,
+    launchLogoPending: Boolean,
+    dismissLaunchLogo: () -> Unit,
     viewModel: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
@@ -2950,6 +2973,22 @@ private fun BitChordApp(
         if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_HOME
     }
 
+    // Home owns the normal landing slot; onboarding owns it on a first install.
+    val launchOnboarding = remember { onboardingVisible }
+    val launchLogoActive = launchLogoPending && !reducePlayerMotion && !showNowPlaying &&
+        webSession == null && onboardingVisible == launchOnboarding &&
+        (onboardingVisible || (selectedTab == TAB_HOME && route == null && detail == null &&
+            selectedMoodGenre == null))
+    val launchLogoBounds = remember { mutableStateOf<Rect?>(null) }
+    val launchLogoTarget = if (launchLogoActive) {
+        Modifier.coldBootLogoTarget(launchLogoBounds)
+    } else {
+        Modifier
+    }
+    LaunchedEffect(launchLogoPending, launchLogoActive) {
+        if (launchLogoPending && !launchLogoActive) dismissLaunchLogo()
+    }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -3603,6 +3642,7 @@ private fun BitChordApp(
                                 // Nothing on Home is seen while the greeting covers it.
                                 artworkMotion = artworkMotion,
                                 replayYear = replayYearBadge,
+                                logoModifier = if (onboardingVisible) Modifier else launchLogoTarget,
                                 onTopPickLongPress = { pick ->
                                     pick.browseId?.let { browseId ->
                                         onShelfLongPress(
@@ -5668,6 +5708,7 @@ private fun BitChordApp(
                 onNameChosen = ListenTogether::setNickname,
                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                 onFinish = AppSettings::setOnboardingComplete,
+                logoModifier = if (onboardingVisible) launchLogoTarget else Modifier,
             )
         }
 
@@ -6301,6 +6342,14 @@ private fun BitChordApp(
             )
         }
 
+        if (launchLogoActive) {
+            ColdBootLogoOverlay(
+                targetBounds = launchLogoBounds,
+                logoTint = if (onboardingVisible) Color.White else MaterialTheme.colorScheme.onBackground,
+                background = if (onboardingVisible) Color.Black else MaterialTheme.colorScheme.background,
+                onFinished = dismissLaunchLogo,
+            )
+        }
     }
 }
 
