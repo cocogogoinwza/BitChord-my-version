@@ -6,48 +6,15 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
-/**
- * Apple Music TTML again, from a third host — and the only one here that will
- * answer to a recording rather than to a name.
- *
- * The catalogue is the same one [BetterLyrics] serves; on a track both have,
- * the documents come back byte for byte identical. What it adds is a different
- * matcher over that catalogue, which is not nothing — it finds tracks
- * [BetterLyrics] misses, particularly outside the English-language releases —
- * and, more importantly, an index by ISRC.
- *
- * ### Why the ISRC matters
- *
- * Every other source here is asked for a title, an artist and a length, and
- * hopes. "Dracula" by Tame Impala exists as a single at 205 seconds and an
- * album cut at 206, with different words in places, and nothing in a fuzzy
- * match reliably tells those apart. An ISRC names one recording and only that
- * recording, so a lookup that has one cannot come back with the wrong edit.
- *
- * A search here also *reports* the ISRC of whatever it matched, which is where
- * [LyricsRepository] gets one to hand to the sources that can use it. That is
- * the whole arrangement: this asks by name once, and everything afterwards can
- * ask by recording.
- *
- * Two requests either way — the search returns a URL rather than the document,
- * so the TTML itself is a second fetch from the storage host.
- */
 object BiniLyrics {
 
     private const val BASE = "https://lyrics-api.binimum.org/"
 
-    /** Lyrics, and the ISRC of the recording they were matched to. */
+    private val ARTIST_SPLIT = Regex("""\s*(?:,|&|;|/|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s+x\s+)\s*""", RegexOption.IGNORE_CASE)
+    private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
+
     data class Match(val isrc: String?, val lines: List<LyricLine>)
 
-    /**
-     * Which recording this is, without fetching its words.
-     *
-     * The search is small — a couple of hundred bytes — and it is the only
-     * request any source here makes whose answer is useful to the *other*
-     * sources. [LyricsRepository] runs it on its own, before it asks anybody
-     * for lyrics, so that everything downstream can name the recording rather
-     * than describe it.
-     */
     internal suspend fun identify(
         title: String,
         artist: String,
@@ -55,35 +22,55 @@ object BiniLyrics {
         album: String? = null,
         isrc: String? = null,
     ): Hit? = withContext(Dispatchers.IO) {
+        if (!isrc.isNullOrBlank()) {
+            queryByIsrc(isrc)?.let { return@withContext it }
+        }
+
+        val cleanAlbum = album?.takeIf { it.isNotBlank() }
+        val primaryArtist = artist.split(ARTIST_SPLIT).firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: artist
+        val bareTitle = title.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
+            .ifEmpty { title }
+
+        // ลำดับการค้นหา: เก็บ durationMs ไว้ทุกสเต็ปเพื่อล็อกแทร็ก Dolby Atmos ที่มีความยาวตรงกัน
+        val attempts = linkedSetOf(
+            SearchAttempt(title, artist, cleanAlbum, durationMs),
+            SearchAttempt(title, artist, null, durationMs),
+            SearchAttempt(bareTitle, primaryArtist, null, durationMs),
+            SearchAttempt(bareTitle, primaryArtist, null, 0L)
+        )
+
+        for (attempt in attempts) {
+            val hit = queryByMetadata(attempt)
+            if (hit != null) return@withContext hit
+        }
+        null
+    }
+
+    private fun queryByIsrc(isrc: String): Hit? {
         val url = BASE.toHttpUrl().newBuilder()
+            .addQueryParameter("isrc", isrc)
+            .build()
+        val body = lyricsGet(url.toString()) ?: return null
+        val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull() ?: return null
+        return response.results.orEmpty().firstOrNull()
+    }
+
+    private fun queryByMetadata(q: SearchAttempt): Hit? {
+        val url = BASE.toHttpUrl().newBuilder()
+            .addQueryParameter("track", q.title)
+            .addQueryParameter("artist", q.artist)
             .apply {
-                if (!isrc.isNullOrBlank()) {
-                    // Nothing else is worth sending: the recording is named, and
-                    // a title alongside it could only ever disagree with it.
-                    addQueryParameter("isrc", isrc)
-                } else {
-                    addQueryParameter("track", title)
-                    addQueryParameter("artist", artist)
-                    if (!album.isNullOrBlank()) addQueryParameter("album", album)
-                    val seconds = durationMs / 1000
-                    if (seconds > 0) addQueryParameter("duration", seconds.toString())
-                }
+                if (!q.album.isNullOrBlank()) addQueryParameter("album", q.album)
+                val seconds = q.durationMs / 1000
+                if (seconds > 0) addQueryParameter("duration", seconds.toString())
             }
             .build()
 
-        // A miss is a 404 here rather than an empty result set, which
-        // [lyricsGet] already turns into a null.
-        val body = lyricsGet(url.toString()) ?: return@withContext null
-        val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
-            ?: return@withContext null
-        val results = response.results.orEmpty()
-        if (!isrc.isNullOrBlank()) results.firstOrNull() else best(results, title, artist, durationMs)
+        val body = lyricsGet(url.toString()) ?: return null
+        val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull() ?: return null
+        return best(response.results.orEmpty(), q.title, q.artist, q.durationMs)
     }
 
-    /**
-     * The search by name can put a different recording first. So a hit is taken only if it
-     * passes the checks in [LrcRed.best].
-     */
     fun best(results: List<Hit>, title: String, artist: String, durationMs: Long): Hit? {
         val asLrcRed = results.map {
             LrcRed.Hit(isrc = it.isrc, title = it.trackName, artist = it.artistName, duration = it.duration?.toDouble())
@@ -92,11 +79,6 @@ object BiniLyrics {
         return results.firstOrNull { it.isrc == match.isrc }
     }
 
-    /**
-     * The document a search already found, fetched and parsed. These are
-     * [LrcRed]'s own files now, so [LyricsRepository] passes a [get] that
-     * shares the one download between the two.
-     */
     suspend fun lyricsFor(
         hit: Hit,
         get: suspend (String) -> String? = { lyricsGet(it) },
@@ -116,10 +98,16 @@ object BiniLyrics {
         get: suspend (String) -> String? = { lyricsGet(it) },
     ): Match? = identify(title, artist, durationMs, album, isrc)?.let { lyricsFor(it, get) }
 
+    private data class SearchAttempt(
+        val title: String,
+        val artist: String,
+        val album: String?,
+        val durationMs: Long,
+    )
+
     @Serializable
     data class Response(
         val total: Int? = null,
-        /** How it matched — `HIT-EXACT` and friends. Logged, not acted on. */
         val source: String? = null,
         val results: List<Hit>? = null,
     )
@@ -131,7 +119,6 @@ object BiniLyrics {
         @SerialName("album_name") val albumName: String? = null,
         val duration: Int? = null,
         val isrc: String? = null,
-        /** `word` or `line`; the document itself is the authority. */
         @SerialName("timing_type") val timingType: String? = null,
         val lyricsUrl: String? = null,
     )
