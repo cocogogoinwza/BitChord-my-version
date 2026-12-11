@@ -1,8 +1,3 @@
-/**
- * The lyric providers, in default priority: LyricsSource.kt's declaration
- * order, minus its hidden entries (SimpMusic and Megalobiz). The user can
- * reorder and switch them off, as on the desktop (useLyricsSettings).
- */
 export const LYRICS_SOURCES = [
   { id: 'lrc-red', label: 'lrc.red', detail: 'Apple timings by recording, syllable by syllable', wordSynced: true },
   { id: 'bini', label: 'BiniLyrics', detail: 'The same Apple timings, matched on the recording itself', wordSynced: true },
@@ -21,11 +16,6 @@ export type LyricsSourceId = (typeof LYRICS_SOURCES)[number]['id'];
 
 export const sourceById = (id: string) => LYRICS_SOURCES.find((s) => s.id === id);
 
-/**
- * A saved order brought up to date with this build (LyricsSource.ordered):
- * unknown ids dropped, and a source added since slotted in right after the
- * one it's declared behind, so it lands where a fresh install puts it.
- */
 export function orderedSources(saved: readonly string[]): LyricsSourceId[] {
   const offered = LYRICS_SOURCES.map((s) => s.id);
   const result = [...new Set(saved)].filter((id): id is LyricsSourceId => (offered as readonly string[]).includes(id));
@@ -37,24 +27,54 @@ export function orderedSources(saved: readonly string[]): LyricsSourceId[] {
   return result;
 }
 
-// ---- LyricsQuery.kt -------------------------------------------------------------------
+const ATMOS_TAG = /\b(?:dolby\s*atmos|atmos|spatial\s*audio|360\s*reality\s*audio)\b/i;
+const AUDIO_EXT = /\.(?:flac|m4a|mp3|wav|alac|aac|ogg|opus|dsf|dff)$/i;
 
-const CREDITS = [
-  /\s*[([]\s*(feat|ft|featuring|with)\b[^)\]]*[)\]]/gi,
-  /\s+(feat|ft|featuring)\.?\s+.*$/gi,
-  /\s*[([]\s*(official\s*)?(music\s*)?(video|audio|visuali[sz]er|lyrics?\s*video|lyrics?|m\/?v|hd|hq|4k|full\s*song)\s*[)\]]/gi,
+const NOISE_PATTERNS = [
+  /\s*[([]\s*(?:feat|ft|featuring|with|prod\.?|produced by)\b[^)\]]*[)\]]/gi,
+  /\s+(?:feat|ft|featuring)\.?\s+.*$/gi,
+  /\s*[([]\s*(?:dolby\s*atmos|atmos|spatial\s*audio|360\s*reality\s*audio|hi-?res(?:\s*lossless)?|lossless|master|mqa|dsd\d*|alac|flac|\d{2}-?bit(?:\/\d+(?:\.\d+)?\s*khz)?|\d+(?:\.\d+)?\s*khz)\s*[)\]]/gi,
+  /\s*-\s*(?:dolby\s*atmos|spatial\s*audio|hi-?res|lossless|master)\b.*$/gi,
+  /\s*[([]\s*(?:official\s*)?(?:music\s*)?(?:video|audio|visuali[sz]er|lyrics?\s*video|lyrics?|m\/?v|hd|hq|4k|8k|full\s*song|explicit|clean)\s*[)\]]/gi,
   /\s*[([]\s*official\s*[)\]]/gi,
 ];
 
-/** A YouTube title as a lyrics database indexed it: credits and packaging off, version words kept. */
+/** Detects whether the playing track is a Dolby Atmos / Spatial Audio master. */
+export function isDolbyAtmosTrack(title: string, album?: string | null): boolean {
+  return ATMOS_TAG.test(title) || (!!album && ATMOS_TAG.test(album));
+}
+
+/** Cleans album name from Atmos/Hi-Res tags when falling back to standard catalog search. */
+export function cleanAlbumForSearch(album: string | null): string | null {
+  if (!album) return null;
+  const cleaned = album
+    .replace(/\s*[([]\s*(?:dolby\s*atmos|atmos|spatial\s*audio|hi-?res(?:\s*lossless)?|lossless|master|deluxe(?:\s*edition)?|\d{2}-?bit.*?)\s*[)\]]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || null;
+}
+
+/** Super-cleans track titles for lyrics lookup while preserving version tags (live, remix, acoustic). */
 export function forLyricsSearch(title: string): string {
-  let name = title;
-  for (const pattern of CREDITS) name = name.replace(pattern, ' ');
-  const cleaned = name.replace(/\s+/g, ' ').trim().replace(/[,\-–—]+$/, '').trim();
+  let name = title.replace(AUDIO_EXT, '');
+  for (const pattern of NOISE_PATTERNS) {
+    name = name.replace(pattern, ' ');
+  }
+  const cleaned = name
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[,\-–—|]+$/, '')
+    .trim();
   return cleaned || title.trim();
 }
 
-/** " - Topic" off an auto-generated channel name. */
+/** Strips "- Topic", "VEVO", and featured artist tails from artist names. */
 export function artistForLyricsSearch(artist: string): string {
-  return artist.replace(/ - Topic$/, '').trim() || artist.trim();
+  const cleaned = artist
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .replace(/\s+(?:feat|ft|featuring)\.?\s+.*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || artist.trim();
 }
