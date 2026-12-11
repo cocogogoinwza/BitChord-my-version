@@ -22,6 +22,11 @@ object LyricsRepository {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSweepJob = AtomicReference<Job?>(null)
 
+    private val ATMOS_TAG = Regex("""\s*[(\[](?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master[)\]]""", RegexOption.IGNORE_CASE)
+
+    private fun String.cleanAlbumForSearch(): String? =
+        replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
+
     suspend fun lyrics(
         videoId: String,
         title: String,
@@ -45,10 +50,11 @@ object LyricsRepository {
 
         val searchTitle = title.forLyricsSearch()
         val searchArtist = artist.artistForLyricsSearch()
+        val searchAlbum = album?.cleanAlbumForSearch()
 
         val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
         val hit = if (known == null) {
-            identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
+            identify(videoId, searchTitle, searchArtist, durationMs, searchAlbum, sequence)
         } else {
             null
         }
@@ -71,7 +77,7 @@ object LyricsRepository {
                         searchTitle,
                         searchArtist,
                         durationMs,
-                        album,
+                        searchAlbum,
                         recording,
                         hit,
                         documents::get,
@@ -88,7 +94,7 @@ object LyricsRepository {
             }
         }
 
-        // สั่งให้ซอร์สที่เหลือทั้งหมด (รวมถึง Genius ถ้ายังไม่มีตัวอื่นเจอ) ทำงานต่อจนครบทุกตัว
+        // สั่งให้ซอร์สที่เหลือทั้งหมดทำงานต่อจนครบทุกตัว
         backgroundScope.launch(sweepJob) {
             racing.forEach { (_, job) ->
                 runCatching { job.await() }
@@ -156,7 +162,7 @@ object LyricsRepository {
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
         Result(source, lines.withBackgroundVocals())
 
-    private const val IDENTIFY_TIMEOUT_MS = 2_500L
+    private const val IDENTIFY_TIMEOUT_MS = 3_000L
 
     private suspend fun identify(
         videoId: String,
