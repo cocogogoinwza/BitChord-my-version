@@ -141,7 +141,7 @@ object LyricsRepository {
                     ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get))
                     ?.also { remember(videoId, it.isrc) }
                     ?.lines
-            LyricsSource.UNISON -> Unison.lyrics(title, artist, durationMs, album)
+            LyricsSource.UNISON -> Unison.lyrics(title, artist, videoId, isrc)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
             LyricsSource.YOUTUBE_TRANSCRIPT -> YouTubeTranscriptLyrics.lyrics(videoId)
             LyricsSource.YOUTUBE_MUSIC -> YouTubeMusicLyrics.lyrics(videoId)
