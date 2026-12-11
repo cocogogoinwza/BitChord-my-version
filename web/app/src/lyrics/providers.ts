@@ -18,6 +18,8 @@ export interface LyricsQuery {
   album: string | null;
   /** The recording, when known (BiniLyrics found it, or a previous lookup did). */
   isrc: string | null;
+  /** True when the playing audio stream is Dolby Atmos / Spatial Audio. */
+  isAtmos?: boolean;
 }
 
 /** Fetches a document once per lookup, however many providers want it (LyricsRepository.SharedDocuments). */
@@ -87,11 +89,18 @@ const artistsOf = (artist: string) => new Set(artist.split(ARTIST_SEPARATORS).ma
 const sameSet = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((x) => b.has(x));
 
 /** The hit that is this recording, or null: every test a requirement, the closest length wins. */
-export function bestLrcRedHit(hits: LrcRedHit[], title: string, artist: string, durationMs: number): LrcRedHit | null {
+export function bestLrcRedHit(
+  hits: LrcRedHit[],
+  title: string,
+  artist: string,
+  durationMs: number,
+  isAtmos = false,
+): LrcRedHit | null {
   const wantedTitle = coreOf(title);
   const wantedVersion = versionOf(title);
   const wantedArtists = artistsOf(artist);
   const secs = durationMs / 1000;
+  const maxTolerance = isAtmos && durationMs > 0 ? 3 : 15;
   const distance = (hit: LrcRedHit) => (durationMs > 0 && hit.duration != null ? Math.abs(hit.duration - secs) : 0);
   const passing = hits.filter(
     (hit) =>
@@ -100,7 +109,7 @@ export function bestLrcRedHit(hits: LrcRedHit[], title: string, artist: string, 
       coreOf(hit.title) === wantedTitle &&
       sameSet(versionOf(hit.title), wantedVersion) &&
       (!wantedArtists.size || [...artistsOf(hit.artist ?? '')].some((a) => wantedArtists.has(a))) &&
-      distance(hit) <= 3,
+      distance(hit) <= maxTolerance,
   );
   return passing.sort((a, b) => distance(a) - distance(b))[0] ?? null;
 }
@@ -112,7 +121,7 @@ export async function lrcRed(q: LyricsQuery, get: SharedGet): Promise<Parsed | n
     if (found) return found;
   }
   const body = json<{ hits?: LrcRedHit[] }>(await lyricsGet(urlWith(`${LRC_RED}search.json`, { q: `${q.title} ${q.artist}`.trim() })));
-  const hit = bestLrcRedHit(body?.hits ?? [], q.title, q.artist, q.durationMs);
+  const hit = bestLrcRedHit(body?.hits ?? [], q.title, q.artist, q.durationMs, !!q.isAtmos);
   const url = lrcRedDocument(hit?.isrc);
   return url && url !== known ? fromTtml(await get(url)) : null;
 }
@@ -165,8 +174,6 @@ export async function unison(q: LyricsQuery): Promise<Parsed | null> {
 
 // ---- LyricsPlus (LyricsPlus.kt) ------------------------------------------------------------------
 
-// atomix.one (bad certificate), prjktla.workers.dev (worker deleted) and the
-// two vercel.app deployments (disabled, 402) were dropped on 2026-10-17.
 const MIRRORS = ['https://lyricsplus.prjktla.my.id', 'https://lyricsplus.binimum.org'];
 let lastGoodMirror: string | null = null;
 
@@ -206,7 +213,6 @@ export function parseLyricsPlus(response: LyricsPlusResponse): LyricLine[] {
 
 export async function lyricsPlus(q: LyricsQuery): Promise<Parsed | null> {
   const hosts = lastGoodMirror ? [lastGoodMirror, ...MIRRORS.filter((m) => m !== lastGoodMirror)] : MIRRORS;
-  // All at once; the first mirror with something usable wins (a 404 doesn't).
   return new Promise((resolve) => {
     let pending = hosts.length;
     let done = false;
@@ -257,9 +263,6 @@ export async function youtubeMusicLyrics(q: LyricsQuery): Promise<Parsed | null>
   try {
     const { getMusicClient, browseAsAndroidMusic } = await import('@/playback/youtube/innertube');
     const yt = await getMusicClient();
-    // The web client is answered with the plain description shelf even when
-    // the track has timed lyrics; only the Android Music client gets the
-    // timedLyricsModel. Ask as the phone first, then fall back to the shelf.
     try {
       const watch = await yt.actions.execute('/next', { videoId: q.videoId, client: 'YTMUSIC', parse: false });
       const browseId = findLyricsBrowseId(watch.data);
@@ -284,7 +287,6 @@ export async function youtubeCaptions(q: LyricsQuery): Promise<Parsed | null> {
   try {
     const { getMusicClient } = await import('@/playback/youtube/innertube');
     const yt = await getMusicClient();
-    // get_transcript takes a tiny protobuf: field 1, length, the video id.
     const id = new TextEncoder().encode(q.videoId);
     const params = btoa(String.fromCharCode(10, id.length, ...id));
     const response = await yt.actions.execute('/get_transcript', { params, client: 'YTMUSIC' });
@@ -341,12 +343,13 @@ export function isKugouInstrumentalNotice(lrc: string): boolean {
 export async function kugou(q: LyricsQuery): Promise<Parsed | null> {
   const keyword = `${stripParenthetical(q.title)} - ${stripParenthetical(q.artist)}${q.album ? ` ${q.album}` : ''}`;
   const secs = Math.floor(q.durationMs / 1000);
+  const tolerance = q.isAtmos && secs > 0 ? 3 : 15;
   const ext = { route: 'extension' as const };
   const songs = json<{ data?: { info?: { hash: string; duration?: number }[] } }>(
     await lyricsGet(urlWith('https://mobileservice.kugou.com/api/v3/search/song', { version: 9108, plat: 0, pagesize: 8, showtype: 0, keyword }), ext),
   );
   const hashes = (songs?.data?.info ?? [])
-    .filter((s) => secs <= 0 || Math.abs((s.duration ?? -1) - secs) <= 8)
+    .filter((s) => secs <= 0 || Math.abs((s.duration ?? -1) - secs) <= tolerance)
     .sort((a, b) => Math.abs((a.duration ?? 0) - secs) - Math.abs((b.duration ?? 0) - secs))
     .map((s) => s.hash);
   type Candidates = { candidates?: { id: string; accesskey: string }[] };
@@ -382,15 +385,22 @@ export async function lrclib(q: LyricsQuery): Promise<Parsed | null> {
   const title = lrclibClean(q.title);
   const artist = lrclibClean(q.artist);
   const secs = Math.floor(q.durationMs / 1000);
-  const exact = json<{ syncedLyrics?: string }>(
-    await lyricsGet(urlWith('https://lrclib.net/api/get', { track_name: title, artist_name: artist, duration: secs })),
-  )?.syncedLyrics;
-  let synced = exact;
+  const tolerance = q.isAtmos && secs > 0 ? 3 : 15;
+  let synced: string | undefined;
+
+  if (secs > 0) {
+    synced = json<{ syncedLyrics?: string }>(
+      await lyricsGet(urlWith('https://lrclib.net/api/get', { track_name: title, artist_name: artist, duration: secs })),
+    )?.syncedLyrics;
+  }
+
   if (!synced) {
-    const hits = json<{ syncedLyrics?: string; duration?: number }[]>(await lyricsGet(urlWith('https://lrclib.net/api/search', { track_name: title, artist_name: artist })));
+    const hits = json<{ syncedLyrics?: string; duration?: number }[]>(
+      await lyricsGet(urlWith('https://lrclib.net/api/search', { track_name: title, artist_name: artist })),
+    );
     synced = (hits ?? [])
-      .filter((h) => h.syncedLyrics?.trim())
-      .sort((a, b) => Math.abs((a.duration ?? 0) - secs) - Math.abs((b.duration ?? 0) - secs))[0]?.syncedLyrics;
+      .filter((h) => h.syncedLyrics?.trim() && (secs <= 0 || Math.abs((h.duration ?? 0) - secs) <= tolerance))
+      .sort((a, b) => (secs > 0 ? Math.abs((a.duration ?? 0) - secs) - Math.abs((b.duration ?? 0) - secs) : 0))[0]?.syncedLyrics;
   }
   return synced ? fromLines(parseLrc(synced)) : null;
 }
