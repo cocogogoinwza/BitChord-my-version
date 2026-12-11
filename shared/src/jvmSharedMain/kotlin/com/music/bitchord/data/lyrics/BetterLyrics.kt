@@ -3,15 +3,23 @@ package com.music.bitchord.data.lyrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 
-/**
- * Word-timed lyrics from BetterLyrics — the backend behind the YouTube Music
- * browser extension of the same name.
- */
 object BetterLyrics {
 
     private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
     private const val PORTATO = "https://lyrics-api.boidu.dev/qq/getLyrics"
+
+    // สร้าง Client แยกอิสระแบบ ViviMusic ไม่ใช้ Http.client ร่วมกับ YouTube
+    private val cleanClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val ARTIST_SPLIT = Regex("""\s*(?:,|&|;|/|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s+x\s+)\s*""", RegexOption.IGNORE_CASE)
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
@@ -23,7 +31,6 @@ object BetterLyrics {
         album: String? = null,
     ): List<LyricLine>? = fetchWithFallback(BASE, title, artist, durationMs, album)
 
-    /** QQ Music's karaoke timings through BetterLyrics' Portato endpoint. */
     suspend fun portato(
         title: String,
         artist: String,
@@ -44,28 +51,14 @@ object BetterLyrics {
         val bareTitle = title.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
             .ifEmpty { title }
 
-        // ลำดับการค้นหาแบบไล่ระดับ (Fallback) เหมือน ArchiveTune ของ Ruka
-        val attempts = linkedSetOf<QueryAttempt>().apply {
-            // 1. ตรงเป๊ะทุกอย่าง (ชื่อเพลง + ศิลปิน + เวลา + อัลบั้ม)
-            add(QueryAttempt(title, artist, seconds, cleanAlbum))
-            // 2. ตัดชื่ออัลบั้มออก (แก้ปัญหาอัลบั้มเวอร์ชัน Dolby Atmos / Deluxe ชื่อไม่ตรง)
-            if (cleanAlbum != null) {
-                add(QueryAttempt(title, artist, seconds, null))
-            }
-            // 3. ใช้ชื่อศิลปินหลักคนเดียว + ตัดอัลบั้ม (แก้ปัญหาเพลง Feat. ที่ฐานข้อมูลเก็บแค่ศิลปินหลัก)
-            if (primaryArtist != artist) {
-                add(QueryAttempt(title, primaryArtist, seconds, null))
-            }
-            // 4. ตัดความยาววินาทีออก (แก้ปัญหาไฟล์ Atmos ความยาวต่างจากเวอร์ชันปกติ 1-3 วินาที)
-            if (seconds != null) {
-                add(QueryAttempt(title, primaryArtist, null, null))
-            }
-            // 5. ตัดวงเล็บต่อท้ายชื่อเพลงออกทั้งหมด
-            if (bareTitle != title) {
-                add(QueryAttempt(bareTitle, primaryArtist, seconds, null))
-                add(QueryAttempt(bareTitle, primaryArtist, null, null))
-            }
-        }
+        val attempts = linkedSetOf(
+            // 1. ค้นหาตรงตัวตามแบบ ViviMusic
+            QueryAttempt(title, artist, seconds, cleanAlbum),
+            // 2. สำรอง: ตัดชื่ออัลบั้มออก (เผื่อเพลง Atmos / Deluxe)
+            QueryAttempt(title, artist, seconds, null),
+            // 3. สำรอง: ตัดวงเล็บชื่อเพลง + ใช้ศิลปินหลัก + ตัดเวลา
+            QueryAttempt(bareTitle, primaryArtist, null, null)
+        )
 
         for (attempt in attempts) {
             val result = queryOnce(endpoint, attempt)
@@ -84,8 +77,18 @@ object BetterLyrics {
             }
             .build()
 
-        val body = lyricsGet(url.toString()) ?: return null
-        return ProviderLyrics.parse(body)
+        val rawBody = runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .build()
+            cleanClient.newCall(request).execute().use { res ->
+                if (res.isSuccessful) res.body?.string() else null
+            }
+        }.getOrNull() ?: return null
+
+        // ส่งให้ ProviderLyrics แกะ JSON คีย์ "ttml" และแปลงเป็นเนื้อเพลงอัตโนมัติ
+        return ProviderLyrics.parse(rawBody)
     }
 
     private data class QueryAttempt(
