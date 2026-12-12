@@ -27,7 +27,7 @@ object LyricsRepository {
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
 
-    suspend fun lyrics(
+        suspend fun lyrics(
         videoId: String,
         title: String,
         artist: String,
@@ -37,6 +37,7 @@ object LyricsRepository {
         order: List<LyricsSource> = LyricsSource.entries,
         prioritizeSyllableSync: Boolean = false,
         isrc: String? = null,
+        isDolbyAtmos: Boolean = false,
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
         onSourceResult: ((LyricsSource, Result?) -> Unit)? = null,
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
@@ -52,9 +53,10 @@ object LyricsRepository {
         val searchArtist = artist.artistForLyricsSearch()
         val searchAlbum = album?.cleanAlbumForSearch()
 
-        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
+        val cacheKey = "$videoId:$isDolbyAtmos"
+        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[cacheKey]
         val hit = if (known == null) {
-            identify(videoId, searchTitle, searchArtist, durationMs, searchAlbum, sequence)
+            identify(cacheKey, searchTitle, searchArtist, durationMs, searchAlbum, sequence, isDolbyAtmos)
         } else {
             null
         }
@@ -74,12 +76,14 @@ object LyricsRepository {
                     val found = fetch(
                         source,
                         videoId,
+                        cacheKey,
                         searchTitle,
                         searchArtist,
                         durationMs,
                         searchAlbum,
                         recording,
                         hit,
+                        isDolbyAtmos,
                         documents::get,
                     )?.let { result(source, it) }
                     onSourceResult?.invoke(source, found)
@@ -161,7 +165,7 @@ object LyricsRepository {
         return found?.takeUnless(KuGou::isInstrumentalNotice)
     }
 
-    private suspend fun identify(
+        private suspend fun identify(
         cacheKey: String,
         title: String,
         artist: String,
@@ -172,7 +176,9 @@ object LyricsRepository {
     ): BiniLyrics.Hit? {
         if (LyricsSource.BINI_LYRICS !in sequence) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
-            runCatching { BiniLyrics.identify(title, artist, durationMs, album, isDolbyAtmos) }.getOrNull()
+            runCatching {
+                BiniLyrics.identify(title, artist, durationMs, album, isDolbyAtmos = isDolbyAtmos)
+            }.getOrNull()
         }
         if (hit == null) return null
         remember(cacheKey, hit.isrc)
