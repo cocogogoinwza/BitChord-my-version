@@ -15,12 +15,13 @@ object BiniLyrics {
 
     data class Match(val isrc: String?, val lines: List<LyricLine>)
 
-    internal suspend fun identify(
+        internal suspend fun identify(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
+        isDolbyAtmos: Boolean = false,
     ): Hit? = withContext(Dispatchers.IO) {
         if (!isrc.isNullOrBlank()) {
             queryByIsrc(isrc)?.let { return@withContext it }
@@ -89,14 +90,15 @@ object BiniLyrics {
         Match(hit.isrc?.takeIf { it.isNotBlank() }, lines)
     }
 
-    suspend fun lyrics(
+        suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): Match? = identify(title, artist, durationMs, album, isrc)?.let { lyricsFor(it, get) }
+        isDolbyAtmos: Boolean = false,
+    ): Match? = identify(title, artist, durationMs, album, isrc, isDolbyAtmos)?.let { lyricsFor(it, get) }
 
     private data class SearchAttempt(
         val title: String,
