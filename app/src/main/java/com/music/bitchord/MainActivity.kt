@@ -1236,23 +1236,28 @@ private fun BitChordApp(
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val lyricsSourceOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val prioritizeSyllableSync by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
+    val playingFormat by com.music.bitchord.data.NerdStats.current.collectAsStateWithLifecycle()
+    val isDolbyAtmos = playingFormat?.isDolbyAtmos == true
+    val isStreamResolved = playingFormat != null || player.durationMs <= 0L
     LaunchedEffect(
         player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources,
-        lyricsSourceOrder, prioritizeSyllableSync,
+        lyricsSourceOrder, prioritizeSyllableSync, isDolbyAtmos, isStreamResolved,
     ) {
         player.song?.let {
             viewModel.loadLyrics(
-                it.videoId,
-                it.title,
-                it.artist,
+                videoId = it.videoId,
+                title = it.title,
+                artist = it.artist,
                 // The player's own length, and the catalogue's where it has
                 // none yet. Paused, ExoPlayer never finishes preparing the
                 // track it was skipped to, so it reports no duration at all —
                 // and a lookup that waits for one waits for ever, which left
                 // the lyrics of a paused track loading until it was played.
-                player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
-                it.albumName,
-                it.localUri,
+                durationMs = player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
+                album = it.albumName,
+                localUri = it.localUri,
+                isDolbyAtmos = isDolbyAtmos,
+                isStreamResolved = isStreamResolved,
             )
         }
     }
@@ -1266,7 +1271,7 @@ private fun BitChordApp(
     val moodsGridState = rememberLazyGridState()
     val searchListState = rememberLazyListState()
     val mixesListState = rememberLazyListState()
-    val currentListState = when (selectedTab) {
+    val currentListState = val (selectedTab) {
         TAB_HOME -> homeListState
         TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
         TAB_RADIO -> mixesListState
