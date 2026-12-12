@@ -42,9 +42,10 @@ object LyricsRepository {
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
         onSourceResult: ((LyricsSource, Result?) -> Unit)? = null,
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
+        cancelPreviousSweep: Boolean = true,
     ): Result? {
-        // ยกเลิกการค้นหาค้างจากเพลงก่อนหน้าเมื่อเปลี่ยนเพลงใหม่
-        activeSweepJob.getAndSet(null)?.cancel()
+        // ยกเลิกการค้นหาค้างจากเพลงก่อนหน้าเมื่อเปลี่ยนเพลงใหม่ (ยกเว้นตอนกดเลือกซอร์สเอง)
+        if (cancelPreviousSweep) activeSweepJob.getAndSet(null)?.cancel()
 
         val sequence = (order + LyricsSource.offered)
             .distinct()
@@ -62,7 +63,7 @@ object LyricsRepository {
         } else {
             null
         }
-        val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
+        onSourceStarted recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
 
         val sweepJob = SupervisorJob()
         val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
@@ -102,8 +103,10 @@ object LyricsRepository {
 
         // สั่งให้ซอร์สที่เหลือทั้งหมดทำงานต่อจนครบทุกตัว
         backgroundScope.launch(sweepJob) {
-            racing.forEach { (_, job) ->
-                runCatching { job.await() }
+        racing
+        .filter { it.first != LyricsSource.GENIUS }
+        .forEach { (_, job) ->
+        runCatching { job.await() }
             }
         }
 
