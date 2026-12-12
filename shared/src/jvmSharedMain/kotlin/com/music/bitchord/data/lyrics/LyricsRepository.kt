@@ -126,26 +126,28 @@ object LyricsRepository {
         return lineSynced ?: plain
     }
 
-    private suspend fun fetch(
+        private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
+        cacheKey: String,
         title: String,
         artist: String,
         durationMs: Long,
         album: String?,
         isrc: String?,
         hit: BiniLyrics.Hit?,
+        isDolbyAtmos: Boolean,
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
-            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
-            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
+            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
+            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(title, artist, durationMs, album, isrc)
             LyricsSource.BINI_LYRICS ->
                 (hit?.let { BiniLyrics.lyricsFor(it, get) }
-                    ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get))
-                    ?.also { remember(videoId, it.isrc) }
+                    ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get, isDolbyAtmos))
+                    ?.also { remember(cacheKey, it.isrc) }
                     ?.lines
             LyricsSource.UNISON -> Unison.lyrics(title, artist, videoId, isrc)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
@@ -159,47 +161,20 @@ object LyricsRepository {
         return found?.takeUnless(KuGou::isInstrumentalNotice)
     }
 
-    private fun result(source: LyricsSource, lines: List<LyricLine>) =
-        Result(source, lines.withBackgroundVocals())
-
-    private const val IDENTIFY_TIMEOUT_MS = 3_000L
-
     private suspend fun identify(
-        videoId: String,
+        cacheKey: String,
         title: String,
         artist: String,
         durationMs: Long,
         album: String?,
         sequence: List<LyricsSource>,
+        isDolbyAtmos: Boolean,
     ): BiniLyrics.Hit? {
         if (LyricsSource.BINI_LYRICS !in sequence) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
-            runCatching { BiniLyrics.identify(title, artist, durationMs, album) }.getOrNull()
+            runCatching { BiniLyrics.identify(title, artist, durationMs, album, isDolbyAtmos) }.getOrNull()
         }
         if (hit == null) return null
-        remember(videoId, hit.isrc)
+        remember(cacheKey, hit.isrc)
         return hit
     }
-
-    private const val REMEMBERED = 100
-
-    private val isrcs: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(REMEMBERED, 0.75f, true) {
-            override fun removeEldestEntry(eldest: Map.Entry<String, String>) = size > REMEMBERED
-        },
-    )
-
-    private fun remember(videoId: String, isrc: String?) {
-        if (isrc.isNullOrBlank() || videoId.isEmpty()) return
-        isrcs.put(videoId, isrc)
-    }
-
-    private class SharedDocuments(private val scope: CoroutineScope) {
-        private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
-
-        suspend fun get(url: String): String? =
-            inFlight.computeIfAbsent(url) { scope.async(Dispatchers.IO) { lyricsGet(url) } }.await()
-
-        fun cancel() = inFlight.values.forEach { it.cancel() }
-    }
-}
