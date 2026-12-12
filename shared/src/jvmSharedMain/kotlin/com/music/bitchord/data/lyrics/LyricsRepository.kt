@@ -91,7 +91,7 @@ object LyricsRepository {
                     onSourceResult?.invoke(source, found)
                     found
                 } catch (cancelled: CancellationException) {
-                    onSourceCancelled?.val(source)
+                    onSourceCancelled?.invoke(source)
                     throw cancelled
                 } catch (_: Exception) {
                     onSourceResult?.invoke(source, null)
