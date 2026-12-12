@@ -357,13 +357,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
-        private data class LyricsRequest(
+    private data class LyricsRequest(
         val videoId: String,
         val title: String,
         val artist: String,
         val durationMs: Long,
         val album: String?,
         val isDolbyAtmos: Boolean = false,
+        val qualityTier: String = "STANDARD",
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -455,14 +456,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 lyricsFor = null
                 return@launch
             }
-    private data class LyricsRequest(
+        private data class LyricsRequest(
         val videoId: String,
         val title: String,
         val artist: String,
         val durationMs: Long,
         val album: String?,
         val isDolbyAtmos: Boolean = false,
-        val qualityTier: String = "STANDARD",
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -664,8 +664,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val selected = picked
                 ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
 
-            if (isHotSwap) {
-                if (selected != null && selected.lines.isNotEmpty()) {
+                    if (isHotSwap) {
+            if (selected != null && selected.lines.isNotEmpty()) {
     private data class LyricsRequest(
         val videoId: String,
         val title: String,
