@@ -455,6 +455,90 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 lyricsFor = null
                 return@launch
             }
+    private data class LyricsRequest(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+        val album: String?,
+        val isDolbyAtmos: Boolean = false,
+        val qualityTier: String = "STANDARD",
+    )
+
+    private var currentLyricsRequest: LyricsRequest? = null
+    private var lyricsGeneration = 0L
+    private var selectedLyricsSource: LyricsSource? = null
+
+    private var lyricsFor: List<Any>? = null
+
+    fun loadLyrics(
+        videoId: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+        localUri: String? = null,
+        isDolbyAtmos: Boolean = false,
+        qualityTier: String = "STANDARD",
+        isStreamResolved: Boolean = true,
+    ) {
+        val sources = if (AppSettings.syncedLyrics.value) {
+            AppSettings.lyricsSources.value
+        } else {
+            emptySet()
+        }
+        val key = lyricsLookupKey(
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier,
+        )
+        if (lyricsFor == key) return
+        if (localUri == null && durationMs <= 0L) return
+
+        // Quality Gate: ถ้าระบบกำลังรอสลับสตรีมเริ่มต้น ให้รอสตรีมนิ่งก่อน
+        if (localUri == null && !isStreamResolved) return
+
+        // เช็กว่าเป็นการเปลี่ยนคุณภาพกลางคัน (ทั้งอัปเกรดและดาวน์เกรด) ของเพลงเดิมหรือไม่
+        val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
+
+        lyricsFor = key
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isDolbyAtmos, qualityTier)
+        selectedLyricsSource = null
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        lyricsProviderResults.clear()
+        _lyricsProviderStates.value =
+            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+
+        if (!isHotSwap) {
+            _lyrics.value = null
+            _lyricsSource.value = null
+        }
+
+        lyricsJob?.cancel()
+        if (sources.isEmpty()) {
+            _lyricsChecked.value = true
+            return
+        }
+        if (!isHotSwap) {
+            _lyricsChecked.value = false
+        }
+
+        lyricsJob = viewModelScope.launch {
+            var embeddedPlain: List<LyricLine>? = null
+            if (localUri != null) {
+                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
+                    _lyrics.value = embedded
+                    _lyricsSource.value = null
+                    _lyricsChecked.value = true
+                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
+                    embeddedPlain = embedded
+                }
+            }
+            if (durationMs <= 0L) {
+                lyricsFor = null
+                return@launch
+            }
             val found = LyricsRepository.lyrics(
                 videoId = videoId,
                 title = title,
@@ -465,6 +549,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 order = AppSettings.lyricsSourceOrder.value,
                 prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
                 isDolbyAtmos = isDolbyAtmos,
+                qualityTier = qualityTier,
                 onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
                     providerFinished(generation, source, result)
@@ -516,7 +601,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-            private fun fetchLyricsProvider(
+                private fun fetchLyricsProvider(
         request: LyricsRequest,
         generation: Long,
         source: LyricsSource,
@@ -533,6 +618,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 order = listOf(source),
                 prioritizeSyllableSync = false,
                 isDolbyAtmos = request.isDolbyAtmos,
+                qualityTier = request.qualityTier,
                 onSourceStarted = { provider -> providerStarted(generation, provider) },
                 onSourceResult = { provider, result ->
                     providerFinished(generation, provider, result)
@@ -3958,5 +4044,5 @@ internal fun lyricsLookupKey(
     sources: Set<LyricsSource>,
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
-    isDolbyAtmos: Boolean = false,
-): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, isDolbyAtmos)
+    qualityTier: String = "STANDARD",
+): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier)
