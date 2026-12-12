@@ -551,6 +551,225 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 isDolbyAtmos = isDolbyAtmos,
                 qualityTier = qualityTier,
                 onSourceStarted = { source -> providerStarted(generation, source) },
+                onSourceResul    private data class LyricsRequest(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+        val album: String?,
+        val isDolbyAtmos: Boolean = false,
+        val qualityTier: String = "STANDARD",
+    )
+
+    private var currentLyricsRequest: LyricsRequest? = null
+    private var lyricsGeneration = 0L
+    private var selectedLyricsSource: LyricsSource? = null
+
+    /**
+     * What the loaded lyrics are for. Both the track *and* the settings that
+     * chose them, so switching a source on or off re-runs the lookup rather
+     * than leaving the last answer sitting on a player that would now find a
+     * different one.
+     */
+    private var lyricsFor: List<Any>? = null
+
+    fun loadLyrics(
+        videoId: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+        localUri: String? = null,
+        isDolbyAtmos: Boolean = false,
+        qualityTier: String = "STANDARD",
+        isStreamResolved: Boolean = true,
+    ) {
+        val sources = if (AppSettings.syncedLyrics.value) {
+            AppSettings.lyricsSources.value
+        } else {
+            emptySet()
+        }
+        val key = lyricsLookupKey(
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier,
+        )
+        if (lyricsFor == key) return
+        if (localUri == null && durationMs <= 0L) return
+
+        // Quality Gate: ถ้าระบบกำลังรอสลับสตรีมเริ่มต้น ให้รอสตรีมนิ่งก่อน
+        if (localUri == null && !isStreamResolved) return
+
+        // เช็กว่าเป็นการเปลี่ยนคุณภาพกลางคัน (ทั้งอัปเกรดและดาวน์เกรด) ของเพลงเดิมหรือไม่
+        val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
+        val previousProviderStates = if (isHotSwap) _lyricsProviderStates.value else emptyMap()
+        val previousProviderResults = if (isHotSwap) lyricsProviderResults.toMap() else emptyMap()
+
+        lyricsFor = key
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isDolbyAtmos, qualityTier)
+        selectedLyricsSource = null
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        lyricsProviderResults.clear()
+        _lyricsProviderStates.value =
+            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+
+        if (!isHotSwap) {
+            _lyrics.value = null
+            _lyricsSource.value = null
+        }
+
+        lyricsJob?.cancel()
+        if (sources.isEmpty()) {
+            _lyricsChecked.value = true
+            return
+        }
+        if (!isHotSwap) {
+            _lyricsChecked.value = false
+        }
+
+        lyricsJob = viewModelScope.launch {
+            var embeddedPlain: List<LyricLine>? = null
+            if (localUri != null) {
+                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
+                    _lyrics.value = embedded
+                    _lyricsSource.value = null
+                    _lyricsChecked.value = true
+                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
+                    embeddedPlain = embedded
+                }
+            }
+            if (durationMs <= 0L) {
+                lyricsFor = null
+                return@launch
+            }
+            val found = LyricsRepository.lyrics(
+                videoId = videoId,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                album = album,
+                sources = sources,
+                order = AppSettings.lyricsSourceOrder.value,
+                prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                isDolbyAtmos = isDolbyAtmos,
+                qualityTier = qualityTier,
+                onSourceStarted = { source -> providerStarted(generation, source) },
+                onSourceResult = { source, result ->
+                    providerFinished(generation, source, result)
+                },
+                onSourceCancelled = { source -> providerCancelled(generation, source) },
+            )
+            val picked = selectedLyricsSource?.let(lyricsProviderResults::get)
+            val selected = picked
+                ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
+
+            if (isHotSwap) {
+                if (selected != null && selected.lines.isNotEmpty()) {
+    private data class LyricsRequest(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+        val album: String?,
+        val isDolbyAtmos: Boolean = false,
+        val qualityTier: String = "STANDARD",
+    )
+
+    private var currentLyricsRequest: LyricsRequest? = null
+    private var lyricsGeneration = 0L
+    private var selectedLyricsSource: LyricsSource? = null
+
+    /**
+     * What the loaded lyrics are for. Both the track *and* the settings that
+     * chose them, so switching a source on or off re-runs the lookup rather
+     * than leaving the last answer sitting on a player that would now find a
+     * different one.
+     */
+    private var lyricsFor: List<Any>? = null
+
+    fun loadLyrics(
+        videoId: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+        localUri: String? = null,
+        isDolbyAtmos: Boolean = false,
+        qualityTier: String = "STANDARD",
+        isStreamResolved: Boolean = true,
+    ) {
+        val sources = if (AppSettings.syncedLyrics.value) {
+            AppSettings.lyricsSources.value
+        } else {
+            emptySet()
+        }
+        val key = lyricsLookupKey(
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier,
+        )
+        if (lyricsFor == key) return
+        if (localUri == null && durationMs <= 0L) return
+
+        // Quality Gate: ถ้าระบบกำลังรอสลับสตรีมเริ่มต้น ให้รอสตรีมนิ่งก่อน
+        if (localUri == null && !isStreamResolved) return
+
+        // เช็กว่าเป็นการเปลี่ยนคุณภาพกลางคัน (ทั้งอัปเกรดและดาวน์เกรด) ของเพลงเดิมหรือไม่
+        val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
+        val previousProviderStates = if (isHotSwap) _lyricsProviderStates.value else emptyMap()
+        val previousProviderResults = if (isHotSwap) lyricsProviderResults.toMap() else emptyMap()
+
+        lyricsFor = key
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isDolbyAtmos, qualityTier)
+        selectedLyricsSource = null
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        lyricsProviderResults.clear()
+        _lyricsProviderStates.value =
+            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+
+        if (!isHotSwap) {
+            _lyrics.value = null
+            _lyricsSource.value = null
+        }
+
+        lyricsJob?.cancel()
+        if (sources.isEmpty()) {
+            _lyricsChecked.value = true
+            return
+        }
+        if (!isHotSwap) {
+            _lyricsChecked.value = false
+        }
+
+        lyricsJob = viewModelScope.launch {
+            var embeddedPlain: List<LyricLine>? = null
+            if (localUri != null) {
+                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
+                    _lyrics.value = embedded
+                    _lyricsSource.value = null
+                    _lyricsChecked.value = true
+                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
+                    embeddedPlain = embedded
+                }
+            }
+            if (durationMs <= 0L) {
+                lyricsFor = null
+                return@launch
+            }
+            val found = LyricsRepository.lyrics(
+                videoId = videoId,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                album = album,
+                sources = sources,
+                order = AppSettings.lyricsSourceOrder.value,
+                prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                isDolbyAtmos = isDolbyAtmos,
+                qualityTier = qualityTier,
+                onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
                     providerFinished(generation, source, result)
                 },
@@ -564,6 +783,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (selected != null && selected.lines.isNotEmpty()) {
                     _lyrics.value = selected.lines
                     _lyricsSource.value = selected.source
+                } else {
+                    // ถ้า tier ใหม่หาไม่เจอ ให้คืนค่าสถานะซอร์สเดิมใน Drawer กลับคืนมาด้วย
+                    lyricsProviderResults.clear()
+                    lyricsProviderResults.putAll(previousProviderResults)
+                    _lyricsProviderStates.value = previousProviderStates
                 }
             } else {
                 if (selected == null && embeddedPlain != null) {
@@ -601,7 +825,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-                private fun fetchLyricsProvider(
+                    private fun fetchLyricsProvider(
         request: LyricsRequest,
         generation: Long,
         source: LyricsSource,
@@ -624,6 +848,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     providerFinished(generation, provider, result)
                 },
                 onSourceCancelled = { provider -> providerCancelled(generation, provider) },
+                cancelPreviousSweep = false,
             )
         }
     }
