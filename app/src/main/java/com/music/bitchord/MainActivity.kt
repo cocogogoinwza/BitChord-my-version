@@ -1237,29 +1237,55 @@ private fun BitChordApp(
     val lyricsSourceOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val prioritizeSyllableSync by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
     val playingFormat by com.music.bitchord.data.NerdStats.current.collectAsStateWithLifecycle()
-    val isDolbyAtmos = playingFormat?.isDolbyAtmos == true
-    val isStreamResolved = playingFormat != null || player.durationMs <= 0L
+    val racingLosslessIds by com.music.bitchord.data.NerdStats.racingLossless.collectAsStateWithLifecycle()
+    val qualityTier = when {
+        playingFormat?.isDolbyAtmos == true -> "ATMOS"
+        playingFormat?.isHiRes == true -> "HIRES"
+        playingFormat?.isLossless == true -> "LOSSLESS"
+        playingFormat?.isHiQuality == true -> "HIQUALITY"
+        else -> "STANDARD"
+    }
+    val isDolbyAtmos = qualityTier == "ATMOS"
+
     LaunchedEffect(
-        player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources,
-        lyricsSourceOrder, prioritizeSyllableSync, isDolbyAtmos, isStreamResolved,
+        player.song?.videoId,
+        player.song?.title,
+        player.song?.artist,
+        player.song?.albumName,
+        player.song?.localUri,
+        player.durationMs,
+        qualityTier,
+        playingFormat != null,
+        racingLosslessIds,
+        syncedLyricsEnabled,
+        lyricsSources,
+        lyricsSourceOrder,
+        prioritizeSyllableSync,
     ) {
-        player.song?.let {
-            viewModel.loadLyrics(
-                videoId = it.videoId,
-                title = it.title,
-                artist = it.artist,
-                // The player's own length, and the catalogue's where it has
-                // none yet. Paused, ExoPlayer never finishes preparing the
-                // track it was skipped to, so it reports no duration at all —
-                // and a lookup that waits for one waits for ever, which left
-                // the lyrics of a paused track loading until it was played.
-                durationMs = player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
-                album = it.albumName,
-                localUri = it.localUri,
-                isDolbyAtmos = isDolbyAtmos,
-                isStreamResolved = isStreamResolved,
-            )
-        }
+        val song = player.song ?: return@LaunchedEffect
+        val isLocal = song.localUri != null
+
+        // 1. ถ้าระบบกำลังแข่งอัปเกรดคุณภาพอยู่ (หน้าต่างอัปเกรดยังไม่หายไป) ให้หยุดรอทันที
+        if (!isLocal && song.videoId in racingLosslessIds) return@LaunchedEffect
+
+        // 2. รอจนกว่าสตรีมจะถูกจับได้จริง (playingFormat != null) เพื่อป้องกันการยิงซ้ำซ้อน
+        val isStreamResolved = isLocal || playingFormat != null
+        if (!isStreamResolved) return@LaunchedEffect
+
+        val resolvedDurationMs = player.durationMs.takeIf { it > 0L }
+            ?: (com.music.bitchord.data.sources.TrackMatcher.secondsOf(song.durationText)?.times(1000L) ?: 0L)
+
+        viewModel.loadLyrics(
+            videoId = song.videoId,
+            title = song.title,
+            artist = song.artist,
+            durationMs = resolvedDurationMs,
+            album = song.albumName,
+            localUri = song.localUri,
+            isDolbyAtmos = isDolbyAtmos,
+            qualityTier = qualityTier,
+            isStreamResolved = isStreamResolved,
+        )
     }
 
     val homeListState = rememberLazyListState()
