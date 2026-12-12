@@ -25,7 +25,6 @@ object BetterLyrics {
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
 
     suspend fun lyrics(
-        suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
