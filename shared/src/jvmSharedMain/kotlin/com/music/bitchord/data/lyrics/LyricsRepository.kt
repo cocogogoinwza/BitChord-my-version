@@ -27,7 +27,7 @@ object LyricsRepository {
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
 
-    suspend fun lyrics(
+        suspend fun lyrics(
         videoId: String,
         title: String,
         artist: String,
@@ -38,6 +38,7 @@ object LyricsRepository {
         prioritizeSyllableSync: Boolean = false,
         isrc: String? = null,
         isDolbyAtmos: Boolean = false,
+        qualityTier: String = "STANDARD",
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
         onSourceResult: ((LyricsSource, Result?) -> Unit)? = null,
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
@@ -53,8 +54,9 @@ object LyricsRepository {
         val searchArtist = artist.artistForLyricsSearch()
         val searchAlbum = album?.cleanAlbumForSearch()
 
-        val cacheKey = "$videoId:$isDolbyAtmos"
+        val cacheKey = "$videoId:$qualityTier"
         val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[cacheKey]
+
         val hit = if (known == null) {
             identify(cacheKey, searchTitle, searchArtist, durationMs, searchAlbum, sequence, isDolbyAtmos)
         } else {
