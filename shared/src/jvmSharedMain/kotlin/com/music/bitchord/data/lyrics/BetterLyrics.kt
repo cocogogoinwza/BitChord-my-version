@@ -25,10 +25,12 @@ object BetterLyrics {
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
 
     suspend fun lyrics(
+        suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
+        isDolbyAtmos: Boolean = false,
     ): List<LyricLine>? = fetchWithFallback(BASE, title, artist, durationMs, album)
 
     suspend fun portato(
@@ -36,6 +38,7 @@ object BetterLyrics {
         artist: String,
         durationMs: Long,
         album: String? = null,
+        isDolbyAtmos: Boolean = false,
     ): List<LyricLine>? = fetchWithFallback(PORTATO, title, artist, durationMs, album)
 
     private suspend fun fetchWithFallback(
