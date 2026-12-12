@@ -357,12 +357,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
-    private data class LyricsRequest(
+        private data class LyricsRequest(
         val videoId: String,
         val title: String,
         val artist: String,
         val durationMs: Long,
         val album: String?,
+        val isDolbyAtmos: Boolean = false,
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -387,13 +388,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * is on disk — and one that fails outright with the connection off, which
      * is what made a downloaded song show nothing offline.
      */
-    fun loadLyrics(
+        fun loadLyrics(
         videoId: String,
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
         localUri: String? = null,
+        isDolbyAtmos: Boolean = false,
+        isStreamResolved: Boolean = true,
     ) {
         val sources = if (AppSettings.syncedLyrics.value) {
             AppSettings.lyricsSources.value
@@ -401,54 +404,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             emptySet()
         }
         val key = lyricsLookupKey(
-            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, isDolbyAtmos,
         )
         if (lyricsFor == key) return
-        // The duration lands a beat after the track, and a database match needs
-        // it. Turned away here rather than inside the job below: claiming the
-        // lookup first and giving it up asynchronously means the very re-trigger
-        // that carries the duration can arrive while the claim still stands, be
-        // dropped as a duplicate, and leave the track marked as being looked up
-        // by nobody — which is what left a paused track loading for ever, since
-        // pausing is when the duration is most likely to arrive a frame late.
         if (localUri == null && durationMs <= 0L) return
+
+        // Quality Gate: ถ้าระบบกำลังรอสลับสตรีมเริ่มต้น ให้รอสตรีมนิ่งก่อน
+        if (localUri == null && !isStreamResolved) return
+
+        // เช็กว่าเป็นการอัปเกรดคุณภาพกลางคันของเพลงเดิมหรือไม่
+        val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
+
         lyricsFor = key
         lyricsGeneration += 1
         val generation = lyricsGeneration
-        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album)
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isDolbyAtmos)
         selectedLyricsSource = null
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
         _lyricsProviderStates.value =
             LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
-        _lyrics.value = null
-        _lyricsSource.value = null
+
+        if (!isHotSwap) {
+            _lyrics.value = null
+            _lyricsSource.value = null
+        }
+
         lyricsJob?.cancel()
         if (sources.isEmpty()) {
-            // Switched off, or every source unticked. Nothing to look up, and
-            // nothing to say about it — the player drops the lyric strip
-            // rather than reporting a track with no lyrics.
             _lyricsChecked.value = true
             return
         }
-        _lyricsChecked.value = false
+        if (!isHotSwap) {
+            _lyricsChecked.value = false
+        }
+
         lyricsJob = viewModelScope.launch {
-            // The file first, and without the duration gate below: a length is
-            // only needed to *match* a track against a stranger's database, and
-            // nothing is being matched here — these lyrics were written into
-            // this exact file, for this exact recording.
-            // Plain words from the file: shown at once, but they only stand in
-            // until a source answers with timing. Most taggers store lyrics
-            // untimed (an MP3's USLT nearly always is), and ending the lookup
-            // on them would cost every such file the synced lyrics it got
-            // before the file's own words were read at all.
             var embeddedPlain: List<LyricLine>? = null
             if (localUri != null) {
                 EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
                     _lyrics.value = embedded
-                    // No source to name: what the file records is the lyrics,
-                    // not which of the eight services they came from months ago.
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
                     if (EmbeddedLyrics.isSynced(embedded)) return@launch
@@ -456,13 +452,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (durationMs <= 0L) {
-                // Duration arrives a beat after the track does; wait for it.
                 lyricsFor = null
                 return@launch
             }
             val found = LyricsRepository.lyrics(
-                videoId, title, artist, durationMs, album, sources,
-                AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                videoId = videoId,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                album = album,
+                sources = sources,
+                order = AppSettings.lyricsSourceOrder.value,
+                prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                isDolbyAtmos = isDolbyAtmos,
                 onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
                     providerFinished(generation, source, result)
@@ -470,16 +472,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
             val picked = selectedLyricsSource?.let(lyricsProviderResults::get)
-            // The file's own words beat a stranger's untimed copy; only timing,
-            // or a provider the listener picked by hand, displaces them.
             val selected = picked
                 ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
-            if (selected == null && embeddedPlain != null) {
-                _lyrics.value = embeddedPlain
-                _lyricsSource.value = null
+
+            if (isHotSwap) {
+                if (selected != null && selected.lines.isNotEmpty()) {
+                    _lyrics.value = selected.lines
+                    _lyricsSource.value = selected.source
+                }
             } else {
-                _lyrics.value = selected?.lines
-                _lyricsSource.value = selected?.source
+                if (selected == null && embeddedPlain != null) {
+                    _lyrics.value = embeddedPlain
+                    _lyricsSource.value = null
+                } else {
+                    _lyrics.value = selected?.lines
+                    _lyricsSource.value = selected?.source
+                }
             }
             _lyricsChecked.value = true
         }
@@ -508,7 +516,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun fetchLyricsProvider(
+            private fun fetchLyricsProvider(
         request: LyricsRequest,
         generation: Long,
         source: LyricsSource,
@@ -524,6 +532,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 sources = setOf(source),
                 order = listOf(source),
                 prioritizeSyllableSync = false,
+                isDolbyAtmos = request.isDolbyAtmos,
                 onSourceStarted = { provider -> providerStarted(generation, provider) },
                 onSourceResult = { provider, result ->
                     providerFinished(generation, provider, result)
@@ -532,7 +541,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
     }
-
+    
     private fun providerStarted(generation: Long, source: LyricsSource) {
         if (generation != lyricsGeneration) return
         _lyricsProviderStates.update { it + (source to LyricsProviderState.FETCHING) }
@@ -3949,4 +3958,5 @@ internal fun lyricsLookupKey(
     sources: Set<LyricsSource>,
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
-): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync)
+    isDolbyAtmos: Boolean = false,
+): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, isDolbyAtmos)
