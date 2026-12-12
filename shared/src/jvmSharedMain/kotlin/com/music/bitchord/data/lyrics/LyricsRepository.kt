@@ -27,7 +27,7 @@ object LyricsRepository {
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
 
-        suspend fun lyrics(
+    suspend fun lyrics(
         videoId: String,
         title: String,
         artist: String,
@@ -130,7 +130,7 @@ object LyricsRepository {
         return lineSynced ?: plain
     }
 
-        private suspend fun fetch(
+    private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
         cacheKey: String,
@@ -165,7 +165,12 @@ object LyricsRepository {
         return found?.takeUnless(KuGou::isInstrumentalNotice)
     }
 
-        private suspend fun identify(
+    private fun result(source: LyricsSource, lines: List<LyricLine>) =
+        Result(source, lines.withBackgroundVocals())
+
+    private const val IDENTIFY_TIMEOUT_MS = 3_000L
+
+    private suspend fun identify(
         cacheKey: String,
         title: String,
         artist: String,
@@ -184,3 +189,26 @@ object LyricsRepository {
         remember(cacheKey, hit.isrc)
         return hit
     }
+
+    private const val REMEMBERED = 100
+
+    private val isrcs: MutableMap<String, String> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(REMEMBERED, 0.75f, true) {
+            override fun removeEldestEntry(eldest: Map.Entry<String, String>) = size > REMEMBERED
+        },
+    )
+
+    private fun remember(cacheKey: String, isrc: String?) {
+        if (isrc.isNullOrBlank() || cacheKey.isEmpty()) return
+        isrcs.put(cacheKey, isrc)
+    }
+
+    private class SharedDocuments(private val scope: CoroutineScope) {
+        private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
+
+        suspend fun get(url: String): String? =
+            inFlight.computeIfAbsent(url) { scope.async(Dispatchers.IO) { lyricsGet(url) } }.await()
+
+        fun cancel() = inFlight.values.forEach { it.cancel() }
+    }
+}
