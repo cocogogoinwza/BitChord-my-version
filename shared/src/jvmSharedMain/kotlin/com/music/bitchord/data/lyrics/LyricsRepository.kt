@@ -63,8 +63,7 @@ object LyricsRepository {
         } else {
             null
         }
-        onSourceStarted recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
-
+        val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
         val sweepJob = SupervisorJob()
         val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
         activeSweepJob.set(sweepJob)
@@ -92,7 +91,7 @@ object LyricsRepository {
                     onSourceResult?.invoke(source, found)
                     found
                 } catch (cancelled: CancellationException) {
-                    onSourceCancelled?.invoke(source)
+                    onSourceCancelled?.val(source)
                     throw cancelled
                 } catch (_: Exception) {
                     onSourceResult?.invoke(source, null)
