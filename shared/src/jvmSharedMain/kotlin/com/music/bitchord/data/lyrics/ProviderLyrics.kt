@@ -9,7 +9,25 @@ import kotlinx.serialization.json.JsonPrimitive
 /** Turns the wire formats used by the smaller providers into BitChord lyrics. */
 object ProviderLyrics {
 
-    fun parse(raw: String): List<LyricLine>? {
+    data class DetailedResult(
+        val lines: List<LyricLine>,
+        val rawContent: String,
+        val spatialOffset: String?,
+    )
+
+    private val SPATIAL_OFFSET_REGEX = Regex(
+        """spatialOffset\s*[:=]\s*["']?([^"'\s>]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun extractSpatialOffset(rawOrContent: String?): String? {
+        if (rawOrContent.isNullOrBlank()) return null
+        return SPATIAL_OFFSET_REGEX.find(rawOrContent)?.groupValues?.getOrNull(1)?.trim()
+    }
+
+    fun parse(raw: String): List<LyricLine>? = parseDetailed(raw)?.lines
+
+    fun parseDetailed(raw: String): DetailedResult? {
         val content = unescapeTtml(unwrap(raw) ?: return null)
         val lines = when {
             content.contains(Regex("""<tt(?:\s|>)""", RegexOption.IGNORE_CASE)) ||
@@ -19,7 +37,12 @@ object ProviderLyrics {
             else -> EnhancedLrc.parse(content).ifEmpty { LrcLib.parseLrc(content) }
                 .ifEmpty { plain(content) }
         }
-        return lines.takeIf { found -> found.any { it.text.isNotBlank() } }
+        val validLines = lines.takeIf { found -> found.any { it.text.isNotBlank() } } ?: return null
+        return DetailedResult(
+            lines = validLines,
+            rawContent = content,
+            spatialOffset = extractSpatialOffset(content),
+        )
     }
 
     private fun plain(content: String): List<LyricLine> {
@@ -92,8 +115,6 @@ object KaraokeLrc {
             val lineStart = match.groupValues[1].toLong()
             val lineDuration = match.groupValues[2].toLong()
             val body = match.groupValues[3]
-            // QRC and YRC stamp each syllable, and say which ones make a word
-            // by leaving the space out between them — see [wordsFromRuns].
             val prefixed = wordsFromRuns(
                 PREFIX_WORD.findAll(body).map { word ->
                     timedRun(word.groupValues[3], word.groupValues[1], word.groupValues[2])
