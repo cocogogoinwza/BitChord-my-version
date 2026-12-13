@@ -68,7 +68,7 @@ object BetterLyrics {
 
         var stereoFallback: List<LyricLine>? = null
 
-        val result = withTimeoutOrNull(4500L) {
+        val result = withTimeoutOrNull(8000L) {
             for (attempt in attempts) {
                 val response = queryOnce(endpoint, attempt, isDolbyAtmos) ?: continue
                 val parsed = response.lines
