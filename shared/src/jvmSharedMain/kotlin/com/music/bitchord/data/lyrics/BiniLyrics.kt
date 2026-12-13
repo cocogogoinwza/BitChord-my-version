@@ -48,8 +48,8 @@ object BiniLyrics {
     ): Hit? = withContext(Dispatchers.IO) {
         var stereoFallback: Hit? = null
 
-        // จำกัดเวลาค้นหาทั้งหมดไม่ให้เกิน 4.5 วิ ถ้าเกินให้คืนค่า stereoFallback ที่เจอทันที
-        val atmosOrDirectHit = withTimeoutOrNull(4500L) {
+        // จำกัดเวลาค้นหาทั้งหมดไม่ให้เกิน 8 วิ ถ้าเกินให้คืนค่า stereoFallback ที่เจอทันที
+        val atmosOrDirectHit = withTimeoutOrNull(8000L) {
             // 1. ถ้ามี ISRC ส่งมา ให้เช็กก่อน
             if (!isrc.isNullOrBlank()) {
                 val isrcHit = queryByIsrc(isrc)
