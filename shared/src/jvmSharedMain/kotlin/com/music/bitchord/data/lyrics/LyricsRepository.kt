@@ -29,7 +29,7 @@ object LyricsRepository {
     private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
 
     private val INDEX_NOISE_TAG = Regex(
-        """[\(\[]\s*(?:taylor's version|from the vault|feat\..*?|ft\..*?|deluxe|explicit|dolby atmos|spatial audio)\s*[\)\]]""",
+        """[\(\[]\s*(?:from the vault|feat\..*?|ft\..*?|deluxe|explicit|dolby atmos|spatial audio)\s*[\)\]]""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -213,26 +213,20 @@ object LyricsRepository {
         return index["$tKey|$aKey"] ?: index[tKey]
     }
 
-    private suspend fun fetchFromPersonalGitHub(
-        title: String,
-        artist: String,
-        isrc: String?,
+    private suspend fun tryLoadGitHubTtml(
+        code: String,
         isDolbyAtmos: Boolean,
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
-        val resolvedIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
-            ?: resolveIsrcFromIndex(title, artist, get)?.trim()?.uppercase()
-            ?: return null
-
         val candidates = if (isDolbyAtmos) {
             listOf(
-                "$GITHUB_TTML_BASE/${resolvedIsrc}_atmos.ttml",
-                "$GITHUB_TTML_BASE/$resolvedIsrc.ttml",
+                "$GITHUB_TTML_BASE/${code}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$code.ttml",
             )
         } else {
             listOf(
-                "$GITHUB_TTML_BASE/$resolvedIsrc.ttml",
-                "$GITHUB_TTML_BASE/${resolvedIsrc}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$code.ttml",
+                "$GITHUB_TTML_BASE/${code}_atmos.ttml",
             )
         }
 
@@ -243,6 +237,25 @@ object LyricsRepository {
             if (parsed.isNotEmpty()) return parsed
         }
         return null
+    }
+
+    private suspend fun fetchFromPersonalGitHub(
+        title: String,
+        artist: String,
+        isrc: String?,
+        isDolbyAtmos: Boolean,
+        get: suspend (String) -> String?,
+    ): List<LyricLine>? {
+        val directIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (directIsrc != null) {
+            tryLoadGitHubTtml(directIsrc, isDolbyAtmos, get)?.let { return it }
+        }
+
+        val indexedIsrc = resolveIsrcFromIndex(title, artist, get)?.trim()?.uppercase()
+            ?.takeIf { it.isNotEmpty() && it != directIsrc }
+            ?: return null
+
+        return tryLoadGitHubTtml(indexedIsrc, isDolbyAtmos, get)
     }
 
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
