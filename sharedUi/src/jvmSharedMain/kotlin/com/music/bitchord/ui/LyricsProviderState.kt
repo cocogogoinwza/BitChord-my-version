@@ -12,5 +12,6 @@ data class LyricsProviderPreview(
     val trackHeader: String,
     val durationText: String,
     val syncTypeLabel: String,
+    val isWordSynced: Boolean = false,
     val previewLines: List<String> = emptyList(),
 )
