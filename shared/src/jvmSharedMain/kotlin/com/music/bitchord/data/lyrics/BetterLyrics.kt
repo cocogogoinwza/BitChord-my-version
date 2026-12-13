@@ -12,7 +12,6 @@ object BetterLyrics {
     private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
     private const val PORTATO = "https://lyrics-api.boidu.dev/qq/getLyrics"
 
-    // สร้าง Client แยกอิสระแบบ ViviMusic ไม่ใช้ Http.client ร่วมกับ YouTube
     private val cleanClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -22,6 +21,7 @@ object BetterLyrics {
     }
 
     private val ARTIST_SPLIT = Regex("""\s*(?:,|&|;|/|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s+x\s+)\s*""", RegexOption.IGNORE_CASE)
+    private val ATMOS_ONLY_TAG = Regex("""\s*[(\[](?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master[)\]]""", RegexOption.IGNORE_CASE)
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
 
     suspend fun lyrics(
@@ -30,7 +30,7 @@ object BetterLyrics {
         durationMs: Long,
         album: String? = null,
         isDolbyAtmos: Boolean = false,
-    ): List<LyricLine>? = fetchWithFallback(BASE, title, artist, durationMs, album)
+    ): List<LyricLine>? = fetchWithFallback(BASE, title, artist, durationMs, album, isDolbyAtmos)
 
     suspend fun portato(
         title: String,
@@ -38,7 +38,7 @@ object BetterLyrics {
         durationMs: Long,
         album: String? = null,
         isDolbyAtmos: Boolean = false,
-    ): List<LyricLine>? = fetchWithFallback(PORTATO, title, artist, durationMs, album)
+    ): List<LyricLine>? = fetchWithFallback(PORTATO, title, artist, durationMs, album, isDolbyAtmos)
 
     private suspend fun fetchWithFallback(
         endpoint: String,
@@ -46,30 +46,49 @@ object BetterLyrics {
         artist: String,
         durationMs: Long,
         album: String?,
+        isDolbyAtmos: Boolean,
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
         val seconds = (durationMs / 1000).takeIf { it > 0 }
-        val cleanAlbum = album?.takeIf { it.isNotBlank() }
+        val cleanTitle = title.replace(ATMOS_ONLY_TAG, "").replace(Regex("""\s+"""), " ").trim().ifEmpty { title }
+        val cleanAlbum = album?.replace(ATMOS_ONLY_TAG, "")?.trim()?.takeIf { it.isNotBlank() }
         val primaryArtist = artist.split(ARTIST_SPLIT).firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: artist
-        val bareTitle = title.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
-            .ifEmpty { title }
+        val bareTitle = cleanTitle.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
+            .ifEmpty { cleanTitle }
 
-        val attempts = linkedSetOf(
-            // 1. ค้นหาตรงตัวตามแบบ ViviMusic
-            QueryAttempt(title, artist, seconds, cleanAlbum),
-            // 2. สำรอง: ตัดชื่ออัลบั้มออก (เผื่อเพลง Atmos / Deluxe)
-            QueryAttempt(title, artist, seconds, null),
-            // 3. สำรอง: ตัดวงเล็บชื่อเพลง + ใช้ศิลปินหลัก + ตัดเวลา
-            QueryAttempt(bareTitle, primaryArtist, null, null)
-        )
+        val attempts = linkedSetOf<QueryAttempt>().apply {
+            add(QueryAttempt(cleanTitle, artist, seconds, cleanAlbum))
+            add(QueryAttempt(cleanTitle, artist, seconds, null))
+            if (isDolbyAtmos) {
+                add(QueryAttempt(cleanTitle, artist, null, cleanAlbum))
+                add(QueryAttempt(cleanTitle, artist, null, null))
+            }
+            add(QueryAttempt(cleanTitle, primaryArtist, seconds, null))
+            add(QueryAttempt(cleanTitle, primaryArtist, null, null))
+            add(QueryAttempt(bareTitle, primaryArtist, seconds, null))
+            add(QueryAttempt(bareTitle, primaryArtist, null, null))
+        }
+
+        var stereoFallback: List<LyricLine>? = null
 
         for (attempt in attempts) {
-            val result = queryOnce(endpoint, attempt)
-            if (!result.isNullOrEmpty()) return@withContext result
+            val response = queryOnce(endpoint, attempt) ?: continue
+            val parsed = response.lines
+            if (parsed.isEmpty()) continue
+
+            // ถ้าไม่ได้เล่น Atmos หรือไฟล์ที่ได้มี spatialOffset จริง ให้ส่งกลับทันที
+            if (!isDolbyAtmos || response.hasSpatialOffset) {
+                return@withContext parsed
+            }
+
+            // ถ้าเล่น Atmos แต่ไฟล์นี้ไม่มี spatialOffset ให้เก็บเป็นตัวสำรองแล้วลองค้นหาชุดอื่นต่อ
+            if (stereoFallback == null) {
+                stereoFallback = parsed
+            }
         }
-        null
+        stereoFallback
     }
 
-    private fun queryOnce(endpoint: String, q: QueryAttempt): List<LyricLine>? {
+    private fun queryOnce(endpoint: String, q: QueryAttempt): QueryResult? {
         val url = endpoint.toHttpUrl().newBuilder()
             .addQueryParameter("s", q.title)
             .addQueryParameter("a", q.artist)
@@ -89,9 +108,15 @@ object BetterLyrics {
             }
         }.getOrNull() ?: return null
 
-        // ส่งให้ ProviderLyrics แกะ JSON คีย์ "ttml" และแปลงเป็นเนื้อเพลงอัตโนมัติ
-        return ProviderLyrics.parse(rawBody)
+        val lines = ProviderLyrics.parse(rawBody) ?: return null
+        val hasSpatial = rawBody.contains("spatialOffset", ignoreCase = true)
+        return QueryResult(lines, hasSpatial)
     }
+
+    private data class QueryResult(
+        val lines: List<LyricLine>,
+        val hasSpatialOffset: Boolean,
+    )
 
     private data class QueryAttempt(
         val title: String,
