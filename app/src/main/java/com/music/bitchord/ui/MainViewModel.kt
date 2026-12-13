@@ -354,6 +354,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val lyricsProviderStates: StateFlow<Map<LyricsSource, LyricsProviderState>> =
         _lyricsProviderStates.asStateFlow()
 
+    private val _lyricsProviderPreviews = MutableStateFlow<Map<LyricsSource, LyricsProviderPreview>>(emptyMap())
+    val lyricsProviderPreviews: StateFlow<Map<LyricsSource, LyricsProviderPreview>> =
+        _lyricsProviderPreviews.asStateFlow()
+
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
@@ -419,6 +423,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
         val previousProviderStates = if (isHotSwap) _lyricsProviderStates.value else emptyMap()
         val previousProviderResults = if (isHotSwap) lyricsProviderResults.toMap() else emptyMap()
+        val previousProviderPreviews = if (isHotSwap) _lyricsProviderPreviews.value else emptyMap()
 
         lyricsFor = key
         lyricsGeneration += 1
@@ -428,6 +433,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
+        _lyricsProviderPreviews.value = emptyMap()
         _lyricsProviderStates.value =
             LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
 
@@ -486,10 +492,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _lyrics.value = selected.lines
                     _lyricsSource.value = selected.source
                 } else {
-                    // ถ้า tier ใหม่หาไม่เจอ ให้คืนค่าสถานะซอร์สเดิมใน Drawer กลับคืนมาด้วย
+                    // ถ้า tier ใหม่หาไม่เจอ ให้คืนค่าสถานะและพรีวิวเดิมกลับคืนมาด้วย
                     lyricsProviderResults.clear()
                     lyricsProviderResults.putAll(previousProviderResults)
                     _lyricsProviderStates.value = previousProviderStates
+                    _lyricsProviderPreviews.value = previousProviderPreviews
                 }
             } else {
                 if (selected == null && embeddedPlain != null) {
@@ -524,6 +531,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 fetchLyricsProvider(request, lyricsGeneration, source)
             }
             LyricsProviderState.NOT_FOUND -> Unit
+        }
+    }
+
+    /** โหลดเนื้อเพลงของซอร์สนั้นมาทำพรีวิวเมื่อผู้ใช้กดกางลูกศร โดยยังไม่สลับเนื้อเพลงหลักทันที */
+    fun requestLyricsPreview(source: LyricsSource) {
+        val request = currentLyricsRequest ?: return
+        val state = _lyricsProviderStates.value[source]
+        if (state == LyricsProviderState.NOT_FETCHED || state == null) {
+            fetchLyricsProvider(request, lyricsGeneration, source)
         }
     }
 
@@ -572,7 +588,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         lyricsProviderResults[source] = result
         _lyricsProviderStates.update { it + (source to LyricsProviderState.FOUND) }
+        currentLyricsRequest?.let { req ->
+            _lyricsProviderPreviews.update { it + (source to buildLyricsPreview(req, source, result.lines)) }
+        }
         if (selectedLyricsSource == source) showLyricsResult(result)
+    }
+
+    private fun buildLyricsPreview(
+        request: LyricsRequest,
+        source: LyricsSource,
+        lines: List<LyricLine>,
+    ): LyricsProviderPreview {
+        val headerParts = listOfNotNull(
+            request.title.takeIf { it.isNotBlank() },
+            request.album?.takeIf { it.isNotBlank() },
+            request.artist.takeIf { it.isNotBlank() },
+        )
+        val totalSec = (request.durationMs / 1000L).coerceAtLeast(0L)
+        val durationStr = String.format(Locale.US, "%d:%02d", totalSec / 60, totalSec % 60)
+
+        val hasWordSync = lines.any { it.isWordSynced }
+        val hasLineSync = lines.any { it.timeMs > 0L }
+        val syncLabel = when {
+            hasWordSync -> "Word-synced lyrics"
+            hasLineSync -> "Line-synced lyrics"
+            else -> "Plain lyrics"
+        }
+
+        val sampleLines = lines
+            .filter { it.text.isNotBlank() }
+            .take(5)
+            .map { line ->
+                if (line.timeMs > 0L || hasLineSync) {
+                    val m = (line.timeMs / 1000L) / 60L
+                    val s = (line.timeMs / 1000L) % 60L
+                    val cs = (line.timeMs % 1000L) / 10L
+                    String.format(Locale.US, "[%02d:%02d.%02d] %s", m, s, cs, line.text)
+                } else {
+                    line.text
+                }
+            }
+
+        return LyricsProviderPreview(
+            trackHeader = headerParts.joinToString(" - "),
+            durationText = durationStr,
+            syncTypeLabel = syncLabel,
+            isWordSynced = hasWordSync || source.wordSynced,
+            previewLines = sampleLines,
+        )
     }
 
     private fun providerCancelled(generation: Long, source: LyricsSource) {
@@ -3973,3 +4036,11 @@ internal fun lyricsLookupKey(
     prioritizeSyllableSync: Boolean,
     qualityTier: String = "STANDARD",
 ): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier)
+
+data class LyricsProviderPreview(
+    val trackHeader: String,
+    val durationText: String,
+    val syncTypeLabel: String,
+    val isWordSynced: Boolean,
+    val previewLines: List<String>,
+)
