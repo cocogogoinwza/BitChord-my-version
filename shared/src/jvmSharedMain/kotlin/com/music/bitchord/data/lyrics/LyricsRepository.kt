@@ -66,24 +66,6 @@ object LyricsRepository {
             null
         }
         val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
-
-        // ด่านแรกสุด: เช็กคลังส่วนตัวบน GitHub ก่อนถ้ามี ISRC
-        if (!recording.isNullOrBlank()) {
-            val targetSource = sequence.firstOrNull {
-                it == LyricsSource.BINI_LYRICS || it == LyricsSource.LRC_RED
-            } ?: sequence.firstOrNull()
-
-            if (targetSource != null) {
-                onSourceStarted?.invoke(targetSource)
-                val githubLines = fetchFromPersonalGitHub(recording, isDolbyAtmos)
-                if (!githubLines.isNullOrEmpty()) {
-                    val found = result(targetSource, githubLines)
-                    onSourceResult?.invoke(targetSource, found)
-                    return found
-                }
-            }
-        }
-
         val sweepJob = SupervisorJob()
         val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
         if (cancelPreviousSweep) activeSweepJob.set(sweepJob)
@@ -131,34 +113,6 @@ object LyricsRepository {
         return pick(racing.map { (source, job) -> source to suspend { job.await() } }, prioritizeSyllableSync)
     }
 
-    private suspend fun fetchFromPersonalGitHub(
-        isrc: String,
-        isDolbyAtmos: Boolean,
-    ): List<LyricLine>? {
-        val cleanIsrc = isrc.trim().uppercase()
-        if (cleanIsrc.isEmpty()) return null
-
-        val candidates = if (isDolbyAtmos) {
-            listOf(
-                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
-                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
-            )
-        } else {
-            listOf(
-                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
-                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
-            )
-        }
-
-        for (url in candidates) {
-            val rawTtml = runCatching { lyricsGet(url) }.getOrNull() ?: continue
-            if (rawTtml.isBlank()) continue
-            val parsed = TtmlLyrics.parse(rawTtml, applySpatialOffset = isDolbyAtmos)
-            if (parsed.isNotEmpty()) return parsed
-        }
-        return null
-    }
-
     internal suspend fun pick(
         racing: List<Pair<LyricsSource, suspend () -> Result?>>,
         prioritizeSyllableSync: Boolean,
@@ -194,6 +148,7 @@ object LyricsRepository {
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
+            LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(isrc, isDolbyAtmos, get)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
@@ -215,6 +170,34 @@ object LyricsRepository {
         return found?.takeUnless(KuGou::isInstrumentalNotice)
     }
 
+    private suspend fun fetchFromPersonalGitHub(
+        isrc: String?,
+        isDolbyAtmos: Boolean,
+        get: suspend (String) -> String?,
+    ): List<LyricLine>? {
+        val cleanIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+
+        val candidates = if (isDolbyAtmos) {
+            listOf(
+                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
+            )
+        } else {
+            listOf(
+                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
+                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
+            )
+        }
+
+        for (url in candidates) {
+            val rawTtml = runCatching { get(url) }.getOrNull() ?: continue
+            if (rawTtml.isBlank()) continue
+            val parsed = TtmlLyrics.parse(rawTtml, applySpatialOffset = isDolbyAtmos)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return null
+    }
+
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
         Result(source, lines.withBackgroundVocals())
 
@@ -229,7 +212,7 @@ object LyricsRepository {
         sequence: List<LyricsSource>,
         isDolbyAtmos: Boolean,
     ): BiniLyrics.Hit? {
-        if (LyricsSource.BINI_LYRICS !in sequence) return null
+        if (LyricsSource.BINI_LYRICS !in sequence && LyricsSource.MY_GITHUB !in sequence) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
             runCatching {
                 BiniLyrics.identify(title, artist, durationMs, album, isDolbyAtmos = isDolbyAtmos)
