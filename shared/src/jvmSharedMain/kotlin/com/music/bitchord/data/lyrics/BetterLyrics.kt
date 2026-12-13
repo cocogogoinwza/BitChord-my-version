@@ -2,6 +2,7 @@ package com.music.bitchord.data.lyrics
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,14 +15,14 @@ object BetterLyrics {
 
     private val cleanClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .build()
     }
 
     private val ARTIST_SPLIT = Regex("""\s*(?:,|&|;|/|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s+x\s+)\s*""", RegexOption.IGNORE_CASE)
-    private val ATMOS_ONLY_TAG = Regex("""\s*[(\[](?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master[)\]]""", RegexOption.IGNORE_CASE)
+    private val ATMOS_ONLY_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
 
     suspend fun lyrics(
@@ -59,33 +60,34 @@ object BetterLyrics {
             add(QueryAttempt(cleanTitle, artist, seconds, cleanAlbum))
             add(QueryAttempt(cleanTitle, artist, seconds, null))
             if (isDolbyAtmos) {
-                add(QueryAttempt(cleanTitle, artist, null, cleanAlbum))
                 add(QueryAttempt(cleanTitle, artist, null, null))
             }
             add(QueryAttempt(cleanTitle, primaryArtist, seconds, null))
-            add(QueryAttempt(cleanTitle, primaryArtist, null, null))
-            add(QueryAttempt(bareTitle, primaryArtist, seconds, null))
             add(QueryAttempt(bareTitle, primaryArtist, null, null))
         }
 
         var stereoFallback: List<LyricLine>? = null
 
-        for (attempt in attempts) {
-            val response = queryOnce(endpoint, attempt) ?: continue
-            val parsed = response.lines
-            if (parsed.isEmpty()) continue
+        val result = withTimeoutOrNull(4500L) {
+            for (attempt in attempts) {
+                val response = queryOnce(endpoint, attempt) ?: continue
+                val parsed = response.lines
+                if (parsed.isEmpty()) continue
 
-            // ถ้าไม่ได้เล่น Atmos หรือไฟล์ที่ได้มี spatialOffset จริง ให้ส่งกลับทันที
-            if (!isDolbyAtmos || response.hasSpatialOffset) {
-                return@withContext parsed
-            }
+                // ถ้าไม่ได้เล่น Atmos หรือไฟล์ที่ได้มี spatialOffset จริง ให้ส่งกลับทันที
+                if (!isDolbyAtmos || response.hasSpatialOffset) {
+                    return@withTimeoutOrNull parsed
+                }
 
-            // ถ้าเล่น Atmos แต่ไฟล์นี้ไม่มี spatialOffset ให้เก็บเป็นตัวสำรองแล้วลองค้นหาชุดอื่นต่อ
-            if (stereoFallback == null) {
-                stereoFallback = parsed
+                // เก็บตัวสำรอง Stereo ไว้ แล้วลองหาตัว Atmos ต่อภายในเวลาที่เหลือ
+                if (stereoFallback == null) {
+                    stereoFallback = parsed
+                }
             }
+            stereoFallback
         }
-        stereoFallback
+
+        result ?: stereoFallback
     }
 
     private fun queryOnce(endpoint: String, q: QueryAttempt): QueryResult? {
