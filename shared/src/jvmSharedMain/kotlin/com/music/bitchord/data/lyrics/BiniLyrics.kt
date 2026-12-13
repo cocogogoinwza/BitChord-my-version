@@ -2,6 +2,7 @@ package com.music.bitchord.data.lyrics
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -12,7 +13,7 @@ object BiniLyrics {
     private const val BASE = "https://lyrics-api.binimum.org/"
 
     private val ARTIST_SPLIT = Regex("""\s*(?:,|&|;|/|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s+x\s+)\s*""", RegexOption.IGNORE_CASE)
-    private val ATMOS_ONLY_TAG = Regex("""\s*[(\[](?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master[)\]]""", RegexOption.IGNORE_CASE)
+    private val ATMOS_ONLY_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
     private val EXTRA_TAG = Regex("""\s*[(\[][^)\]]*[)\]]""")
 
     // แคชไฟล์ TTML ชั่วคราวตอนสแกนหา spatialOffset จะได้ไม่ต้องโหลดซ้ำ 2 รอบ
@@ -47,57 +48,63 @@ object BiniLyrics {
     ): Hit? = withContext(Dispatchers.IO) {
         var stereoFallback: Hit? = null
 
-        // 1. ถ้ามี ISRC ส่งมา ให้เช็กก่อน (แต่ถ้าเล่น Atmos อยู่ ต้องเช็กด้วยว่ามี spatialOffset จริงไหม)
-        if (!isrc.isNullOrBlank()) {
-            val isrcHit = queryByIsrc(isrc)
-            if (isrcHit != null) {
-                if (!isDolbyAtmos) return@withContext isrcHit
-                val url = isrcHit.lyricsUrl
-                if (!url.isNullOrBlank() && fetchTtmlCached(url)?.hasSpatialOffset() == true) {
-                    return@withContext isrcHit
+        // จำกัดเวลาค้นหาทั้งหมดไม่ให้เกิน 4.5 วิ ถ้าเกินให้คืนค่า stereoFallback ที่เจอทันที
+        val atmosOrDirectHit = withTimeoutOrNull(4500L) {
+            // 1. ถ้ามี ISRC ส่งมา ให้เช็กก่อน
+            if (!isrc.isNullOrBlank()) {
+                val isrcHit = queryByIsrc(isrc)
+                if (isrcHit != null) {
+                    if (!isDolbyAtmos) return@withTimeoutOrNull isrcHit
+                    val url = isrcHit.lyricsUrl
+                    if (!url.isNullOrBlank() && fetchTtmlCached(url)?.hasSpatialOffset() == true) {
+                        return@withTimeoutOrNull isrcHit
+                    }
+                    stereoFallback = isrcHit
                 }
-                stereoFallback = isrcHit
             }
+
+            val cleanTitle = title.replace(ATMOS_ONLY_TAG, "").replace(Regex("""\s+"""), " ").trim().ifEmpty { title }
+            val cleanAlbum = album?.replace(ATMOS_ONLY_TAG, "")?.trim()?.takeIf { it.isNotBlank() }
+            val primaryArtist = artist.split(ARTIST_SPLIT).firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: artist
+            val bareTitle = cleanTitle.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
+                .ifEmpty { cleanTitle }
+
+            val attempts = linkedSetOf<SearchAttempt>().apply {
+                add(SearchAttempt(cleanTitle, artist, cleanAlbum, durationMs))
+                add(SearchAttempt(cleanTitle, artist, null, durationMs))
+                if (isDolbyAtmos) {
+                    // ลองค้นแบบไม่ล็อก duration เผื่อเวอร์ชัน Atmos ยาวต่างจาก Stereo 1-2 วิ
+                    add(SearchAttempt(cleanTitle, artist, null, 0L))
+                }
+                add(SearchAttempt(cleanTitle, primaryArtist, null, durationMs))
+                add(SearchAttempt(bareTitle, primaryArtist, null, 0L))
+            }
+
+            for (attempt in attempts) {
+                val results = queryMetadataResults(attempt)
+                if (results.isEmpty()) continue
+
+                // เก็บตัวสำรอง Stereo ไว้ก่อนเสมอตั้งแต่รอบแรกที่เจอ
+                if (stereoFallback == null) {
+                    stereoFallback = best(results, attempt.title, attempt.artist, attempt.durationMs)
+                }
+
+                // ถ้าไม่ได้เล่น Atmos เจอแล้วคืนค่าทันที
+                if (!isDolbyAtmos && stereoFallback != null) {
+                    return@withTimeoutOrNull stereoFallback
+                }
+
+                // ถ้าเล่น Atmos ให้สแกนหาตัวที่มี spatialOffset
+                if (isDolbyAtmos) {
+                    val atmosHit = pickAtmosHit(results, attempt.title, attempt.artist, attempt.durationMs)
+                    if (atmosHit != null) return@withTimeoutOrNull atmosHit
+                }
+            }
+
+            stereoFallback
         }
 
-        val cleanTitle = title.replace(ATMOS_ONLY_TAG, "").replace(Regex("""\s+"""), " ").trim().ifEmpty { title }
-        val cleanAlbum = album?.replace(ATMOS_ONLY_TAG, "")?.trim()?.takeIf { it.isNotBlank() }
-        val primaryArtist = artist.split(ARTIST_SPLIT).firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: artist
-        val bareTitle = cleanTitle.replace(EXTRA_TAG, " ").substringBefore(" - ").replace(Regex("""\s+"""), " ").trim()
-            .ifEmpty { cleanTitle }
-
-        val attempts = linkedSetOf<SearchAttempt>().apply {
-            add(SearchAttempt(cleanTitle, artist, cleanAlbum, durationMs))
-            add(SearchAttempt(cleanTitle, artist, null, durationMs))
-            if (isDolbyAtmos) {
-                add(SearchAttempt(cleanTitle, artist, cleanAlbum, 0L))
-                add(SearchAttempt(cleanTitle, artist, null, 0L))
-            }
-            add(SearchAttempt(cleanTitle, primaryArtist, null, durationMs))
-            add(SearchAttempt(cleanTitle, primaryArtist, null, 0L))
-            add(SearchAttempt(bareTitle, primaryArtist, null, durationMs))
-            add(SearchAttempt(bareTitle, primaryArtist, null, 0L))
-        }
-
-        for (attempt in attempts) {
-            val results = queryMetadataResults(attempt)
-            if (results.isEmpty()) continue
-
-            // ถ้าเล่น Atmos ให้สแกนหาตัวที่มี spatialOffset จากรายการที่ชื่อตรงกันก่อนเสมอ
-            if (isDolbyAtmos) {
-                val atmosHit = pickAtmosHit(results, attempt.title, attempt.artist, attempt.durationMs)
-                if (atmosHit != null) return@withContext atmosHit
-            }
-
-            if (stereoFallback == null) {
-                stereoFallback = best(results, attempt.title, attempt.artist, attempt.durationMs)
-            }
-            if (!isDolbyAtmos && stereoFallback != null) {
-                return@withContext stereoFallback
-            }
-        }
-
-        stereoFallback
+        atmosOrDirectHit ?: stereoFallback
     }
 
     private suspend fun pickAtmosHit(
@@ -109,17 +116,16 @@ object BiniLyrics {
         val candidates = results.filter { !it.lyricsUrl.isNullOrBlank() }
         if (candidates.isEmpty()) return null
 
-        // จัดลำดับให้ตัวที่ซิงก์ระดับคำขึ้นก่อน และกรองเฉพาะตัวที่ชื่อเพลง/ศิลปินตรงเกณฑ์
         val sorted = candidates.sortedByDescending {
             val type = it.timingType?.lowercase().orEmpty()
             "syllable" in type || "word" in type
         }
 
-        for (hit in sorted.take(5)) {
+        // เช็กแค่ 2 อันดับแรกที่ซิงก์ระดับคำ ก็เพียงพอและไม่หน่วงเครื่อง
+        for (hit in sorted.take(2)) {
             val singleCheck = listOf(
                 LrcRed.Hit(isrc = hit.isrc, title = hit.trackName, artist = hit.artistName, duration = hit.duration?.toDouble())
             )
-            // เช็กว่าชื่อเพลงและศิลปินตรงกับเพลงที่เปิดอยู่จริง (ไม่หยิบเพลงอื่นมั่ว)
             if (LrcRed.best(singleCheck, title, artist, durationMs) == null && durationMs > 0L) {
                 if (LrcRed.best(singleCheck, title, artist, 0L) == null) continue
             }
