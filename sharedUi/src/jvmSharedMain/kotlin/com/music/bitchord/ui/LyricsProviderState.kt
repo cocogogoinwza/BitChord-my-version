@@ -7,3 +7,10 @@ enum class LyricsProviderState {
     FOUND,
     NOT_FOUND,
 }
+
+data class LyricsProviderPreview(
+    val trackHeader: String,
+    val durationText: String,
+    val syncTypeLabel: String,
+    val previewLines: List<String> = emptyList(),
+)
