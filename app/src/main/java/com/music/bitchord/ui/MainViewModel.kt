@@ -411,7 +411,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             emptySet()
         }
         val key = lyricsLookupKey(
-            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier,
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier, isDolbyAtmos,
         )
         if (lyricsFor == key) return
         if (localUri == null && durationMs <= 0L) return
@@ -4035,4 +4035,5 @@ internal fun lyricsLookupKey(
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
     qualityTier: String = "STANDARD",
-): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier)
+    isDolbyAtmos: Boolean = false,
+): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier, isDolbyAtmos)
