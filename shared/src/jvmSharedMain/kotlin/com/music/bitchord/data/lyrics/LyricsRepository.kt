@@ -18,6 +18,9 @@ object LyricsRepository {
 
     data class Result(val source: LyricsSource, val lines: List<LyricLine>)
 
+    private const val GITHUB_TTML_BASE =
+        "https://raw.githubusercontent.com/cocogogoinwza/my-atmos-lyrics/main"
+
     /** Scope แยกสำหรับให้ซอร์สที่เหลือค้นหาต่อในพื้นหลังจนครบโดยไม่หน่วงหน้าจอ */
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSweepJob = AtomicReference<Job?>(null)
@@ -44,7 +47,6 @@ object LyricsRepository {
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
         cancelPreviousSweep: Boolean = true,
     ): Result? {
-        // ยกเลิกการค้นหาค้างจากเพลงก่อนหน้าเมื่อเปลี่ยนเพลงใหม่ (ยกเว้นตอนกดเลือกซอร์สเอง)
         if (cancelPreviousSweep) activeSweepJob.getAndSet(null)?.cancel()
 
         val sequence = (order + LyricsSource.offered)
@@ -64,6 +66,24 @@ object LyricsRepository {
             null
         }
         val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
+
+        // ด่านแรกสุด: เช็กคลังส่วนตัวบน GitHub ก่อนถ้ามี ISRC
+        if (!recording.isNullOrBlank()) {
+            val targetSource = sequence.firstOrNull {
+                it == LyricsSource.BINI_LYRICS || it == LyricsSource.LRC_RED
+            } ?: sequence.firstOrNull()
+
+            if (targetSource != null) {
+                onSourceStarted?.invoke(targetSource)
+                val githubLines = fetchFromPersonalGitHub(recording, isDolbyAtmos)
+                if (!githubLines.isNullOrEmpty()) {
+                    val found = result(targetSource, githubLines)
+                    onSourceResult?.invoke(targetSource, found)
+                    return found
+                }
+            }
+        }
+
         val sweepJob = SupervisorJob()
         val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
         if (cancelPreviousSweep) activeSweepJob.set(sweepJob)
@@ -100,7 +120,6 @@ object LyricsRepository {
             }
         }
 
-        // สั่งให้ซอร์สที่เหลือทั้งหมดทำงานต่อจนครบทุกตัว
         backgroundScope.launch(sweepJob) {
             racing
                 .filter { it.first != LyricsSource.GENIUS }
@@ -109,8 +128,35 @@ object LyricsRepository {
                 }
         }
 
-        // รอเลือกผู้ชนะอันดับ 1 ส่งกลับไปโชว์บนหน้าจอทันที โดยไม่สั่ง cancel ตัวที่เหลือทิ้ง
         return pick(racing.map { (source, job) -> source to suspend { job.await() } }, prioritizeSyllableSync)
+    }
+
+    private suspend fun fetchFromPersonalGitHub(
+        isrc: String,
+        isDolbyAtmos: Boolean,
+    ): List<LyricLine>? {
+        val cleanIsrc = isrc.trim().uppercase()
+        if (cleanIsrc.isEmpty()) return null
+
+        val candidates = if (isDolbyAtmos) {
+            listOf(
+                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
+            )
+        } else {
+            listOf(
+                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
+                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
+            )
+        }
+
+        for (url in candidates) {
+            val rawTtml = runCatching { lyricsGet(url) }.getOrNull() ?: continue
+            if (rawTtml.isBlank()) continue
+            val parsed = TtmlLyrics.parse(rawTtml, applySpatialOffset = isDolbyAtmos)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return null
     }
 
     internal suspend fun pick(
