@@ -4036,11 +4036,3 @@ internal fun lyricsLookupKey(
     prioritizeSyllableSync: Boolean,
     qualityTier: String = "STANDARD",
 ): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier)
-
-data class LyricsProviderPreview(
-    val trackHeader: String,
-    val durationText: String,
-    val syncTypeLabel: String,
-    val isWordSynced: Boolean,
-    val previewLines: List<String>,
-)
