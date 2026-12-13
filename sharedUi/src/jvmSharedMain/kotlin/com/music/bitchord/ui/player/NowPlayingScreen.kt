@@ -157,6 +157,7 @@ import com.music.bitchord.ui.theme.StatusBarIcons
 import com.music.bitchord.ui.theme.stableStatusBarInsets
 import com.music.bitchord.ui.theme.rememberArtworkTopBandLuminance
 import com.music.bitchord.ui.theme.topBandScrimAlpha
+import com.music.bitchord.ui.LyricsProviderPreview
 import com.music.bitchord.ui.LyricsProviderState
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
@@ -951,6 +952,8 @@ fun NowPlayingScreen(
     lyricsSource: LyricsSource?,
     lyricsProviderStates: Map<LyricsSource, LyricsProviderState>,
     onSelectLyricsProvider: (LyricsSource) -> Unit,
+    lyricsProviderPreviews: Map<LyricsSource, LyricsProviderPreview> = emptyMap(),
+    onRequestLyricsPreview: (LyricsSource) -> Unit = {},
     lyricsUnavailable: Boolean,
     lyricsOffsetOpen: Boolean,
     onDismissLyricsOffset: () -> Unit,
@@ -1949,6 +1952,8 @@ fun NowPlayingScreen(
                 hazeState = playerHaze,
                 currentSource = lyricsSource,
                 states = lyricsProviderStates,
+                previews = lyricsProviderPreviews,
+                onRequestPreview = onRequestLyricsPreview,
                 onSelect = onSelectLyricsProvider,
                 onDismiss = { showLyricsProviders = false },
             )
