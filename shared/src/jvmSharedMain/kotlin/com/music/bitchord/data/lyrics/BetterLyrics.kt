@@ -63,7 +63,8 @@ object BetterLyrics {
                 add(QueryAttempt(cleanTitle, artist, null, null))
             }
             add(QueryAttempt(cleanTitle, primaryArtist, seconds, null))
-            add(QueryAttempt(bareTitle, primaryArtist, null, null))
+            // ส่ง seconds แนบไปด้วยเสมอในรอบ bareTitle กัน API เดาชื่อเพลงมั่ว
+            add(QueryAttempt(bareTitle, primaryArtist, seconds, null))
         }
 
         var stereoFallback: List<LyricLine>? = null
