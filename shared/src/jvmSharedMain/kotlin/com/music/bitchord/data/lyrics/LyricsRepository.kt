@@ -22,7 +22,7 @@ object LyricsRepository {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSweepJob = AtomicReference<Job?>(null)
 
-    private val ATMOS_TAG = Regex("""\s*[(\[](?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master[)\]]""", RegexOption.IGNORE_CASE)
+        private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
 
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
@@ -55,7 +55,7 @@ object LyricsRepository {
         val searchArtist = artist.artistForLyricsSearch()
         val searchAlbum = album?.cleanAlbumForSearch()
 
-        val cacheKey = "$videoId:$qualityTier"
+        val cacheKey = "$videoId:$qualityTier:$isDolbyAtmos"
         val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[cacheKey]
 
         val hit = if (known == null) {
@@ -66,7 +66,7 @@ object LyricsRepository {
         val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
         val sweepJob = SupervisorJob()
         val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
-        activeSweepJob.set(sweepJob)
+        if (cancelPreviousSweep) activeSweepJob.set(sweepJob)
 
         val documents = SharedDocuments(sweepScope)
 
