@@ -7,6 +7,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.Collections
+import java.util.Locale
 
 object BiniLyrics {
 
@@ -77,16 +78,17 @@ object BiniLyrics {
                     add(SearchAttempt(cleanTitle, artist, null, 0L))
                 }
                 add(SearchAttempt(cleanTitle, primaryArtist, null, durationMs))
-                add(SearchAttempt(bareTitle, primaryArtist, null, 0L))
+                // บังคับส่ง durationMs จริงเสมอ แม้จะเป็นรอบ bareTitle เพื่อกันไปหยิบเพลงอื่นที่ชื่อคล้ายกัน
+                add(SearchAttempt(bareTitle, primaryArtist, null, durationMs))
             }
 
             for (attempt in attempts) {
                 val results = queryMetadataResults(attempt)
                 if (results.isEmpty()) continue
 
-                // เก็บตัวสำรอง Stereo ไว้ก่อนเสมอตั้งแต่รอบแรกที่เจอ
+                // เก็บตัวสำรอง Stereo ไว้ก่อนเสมอตั้งแต่รอบแรกที่เจอ (ใช้ durationMs จริงในการคัดกรองเสมอ)
                 if (stereoFallback == null) {
-                    stereoFallback = best(results, attempt.title, attempt.artist, attempt.durationMs)
+                    stereoFallback = best(results, attempt.title, attempt.artist, durationMs)
                 }
 
                 // ถ้าไม่ได้เล่น Atmos เจอแล้วคืนค่าทันที
@@ -96,7 +98,7 @@ object BiniLyrics {
 
                 // ถ้าเล่น Atmos ให้สแกนหาตัวที่มี spatialOffset
                 if (isDolbyAtmos) {
-                    val atmosHit = pickAtmosHit(results, attempt.title, attempt.artist, attempt.durationMs)
+                    val atmosHit = pickAtmosHit(results, attempt.title, attempt.artist, durationMs)
                     if (atmosHit != null) return@withTimeoutOrNull atmosHit
                 }
             }
@@ -122,13 +124,14 @@ object BiniLyrics {
         }
 
         // เช็กสูงสุด 5 อันดับแรกที่ซิงก์ระดับคำ เผื่อมีหลายเวอร์ชัน (Explicit / Deluxe / Atmos) ซ้อนกัน
-        for (hit in sorted.take(5)) {
+        for ((idx, hit) in sorted.take(5).withIndex()) {
+            val safeIsrc = hit.isrc?.takeIf { it.isNotBlank() }
+                ?: "ZZSYN${idx.toString().padStart(7, '0')}"
             val singleCheck = listOf(
-                LrcRed.Hit(isrc = hit.isrc, title = hit.trackName, artist = hit.artistName, duration = hit.duration?.toDouble())
+                LrcRed.Hit(isrc = safeIsrc, title = hit.trackName, artist = hit.artistName, duration = hit.duration?.toDouble())
             )
-            if (LrcRed.best(singleCheck, title, artist, durationMs) == null && durationMs > 0L) {
-                if (LrcRed.best(singleCheck, title, artist, 0L) == null) continue
-            }
+            // บังคับเช็กความยาวเพลงเสมอ ไม่ fallback เป็น 0L เพื่อกันข้ามไปเอาเพลงอื่น
+            if (LrcRed.best(singleCheck, title, artist, durationMs) == null) continue
 
             val url = hit.lyricsUrl ?: continue
             val ttml = fetchTtmlCached(url) ?: continue
@@ -171,12 +174,19 @@ object BiniLyrics {
             val type = it.timingType?.lowercase().orEmpty()
             "syllable" in type || "word" in type
         }
-        val asLrcRed = prioritized.map {
-            LrcRed.Hit(isrc = it.isrc, title = it.trackName, artist = it.artistName, duration = it.duration?.toDouble())
+        // แปะรหัสชั่วคราวที่ไม่ซ้ำกันให้ทุกตัว เผื่อผลลัพธ์จาก API ไม่มี ISRC (null) จะได้ไม่ชนกันเอง
+        val indexed = prioritized.mapIndexed { idx, hit ->
+            val safeIsrc = hit.isrc?.takeIf { it.isNotBlank() }
+                ?: "ZZSYN${idx.toString().padStart(7, '0')}"
+            hit to LrcRed.Hit(
+                isrc = safeIsrc,
+                title = hit.trackName,
+                artist = hit.artistName,
+                duration = hit.duration?.toDouble(),
+            )
         }
-        val match = LrcRed.best(asLrcRed, title, artist, durationMs) ?: return null
-        return prioritized.firstOrNull { it.isrc == match.isrc && it.lyricsUrl == validResults.firstOrNull { v -> v.isrc == match.isrc }?.lyricsUrl }
-            ?: prioritized.firstOrNull { it.isrc == match.isrc }
+        val match = LrcRed.best(indexed.map { it.second }, title, artist, durationMs) ?: return null
+        return indexed.firstOrNull { it.second.isrc == match.isrc }?.first
     }
 
     suspend fun lyricsFor(
