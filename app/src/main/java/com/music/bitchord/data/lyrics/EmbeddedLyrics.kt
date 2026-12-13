@@ -27,7 +27,7 @@ object EmbeddedLyrics {
     internal fun linesOf(raw: String): List<LyricLine>? {
         val trimmed = raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         if (trimmed.startsWith("<tt", ignoreCase = true) || trimmed.startsWith("<?xml", ignoreCase = true)) {
-            val ttml = TtmlLyrics.parse(raw).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            val ttml = TtmlLyrics.parse(trimmed).takeIf { lines -> lines.any { it.text.isNotBlank() } }
             if (ttml != null) return ttml
         }
         val synced = LrcLib.parseLrc(raw).takeIf { lines -> lines.any { it.text.isNotBlank() } }
