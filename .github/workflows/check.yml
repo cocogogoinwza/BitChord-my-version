@@ -44,10 +44,10 @@ jobs:
       - run: chmod +x gradlew
 
       - name: Tests
-        run: ./gradlew :app:testDevDebugUnitTest
+        run: ./gradlew :app:testDevDebugUnitTest -Pbitchord.bundleWear=false
 
       - name: Build the dev APK
-        run: ./gradlew :app:assembleDevDebug
+        run: ./gradlew :app:assembleDevDebug -Pbitchord.bundleWear=false
 
       - name: Upload the dev APK
         uses: actions/upload-artifact@v4
