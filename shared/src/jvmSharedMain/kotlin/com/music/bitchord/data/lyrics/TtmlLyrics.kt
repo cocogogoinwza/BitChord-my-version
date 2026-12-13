@@ -43,7 +43,19 @@ object TtmlLyrics {
      */
     private const val BACKGROUND_ROLE = "x-bg"
 
-    fun parse(ttml: String): List<LyricLine> = runCatching {
+    private val SPATIAL_OFFSET_ATTR = Regex(
+        """spatialOffset\s*=\s*["']([^"']+)["']""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun extractSpatialOffsetMs(ttml: String): Long {
+        val raw = SPATIAL_OFFSET_ATTR.find(ttml)?.groupValues?.getOrNull(1)?.trim() ?: return 0L
+        val seconds = raw.toDoubleOrNull() ?: return 0L
+        return (seconds * 1000.0).toLong()
+    }
+
+    fun parse(ttml: String, applySpatialOffset: Boolean = false): List<LyricLine> = runCatching {
+        val offsetMs = if (applySpatialOffset) extractSpatialOffsetMs(ttml) else 0L
         val factory = DocumentBuilderFactory.newInstance().apply {
             // The document declares four namespaces and we address attributes
             // by their qualified names (ttm:agent), so leave prefixes intact.
@@ -71,7 +83,7 @@ object TtmlLyrics {
         val sung = ArrayList<Pair<LyricLine, String?>>(paragraphs.length)
         for (i in 0 until paragraphs.length) {
             val paragraph = paragraphs.item(i) as? Element ?: continue
-            val line = lineFrom(paragraph) ?: continue
+            val line = lineFrom(paragraph, offsetMs) ?: continue
             sung += line to paragraph.qualified("ttm:agent").takeIf { it.isNotEmpty() }
         }
         sung.sortBy { it.first.timeMs }
@@ -140,10 +152,10 @@ object TtmlLyrics {
         return ""
     }
 
-    private fun lineFrom(paragraph: Element): LyricLine? {
+    private fun lineFrom(paragraph: Element, offsetMs: Long = 0L): LyricLine? {
         val pieces = mutableListOf<Piece>()
         val backingPieces = mutableListOf<Piece>()
-        collect(paragraph, pieces, backingPieces)
+        collect(paragraph, pieces, backingPieces, offsetMs)
         val words = mergeIntoWords(pieces)
         val backing = mergeIntoWords(backingPieces).takeIf { it.isNotEmpty() }?.let {
             LyricLine(
@@ -159,18 +171,22 @@ object TtmlLyrics {
             // there is nothing here to hang underneath — the bracket in the
             // text is all the separation the document gave.
             val text = paragraph.textContent?.trim().orEmpty()
-            val begin = time(paragraph.getAttribute("begin")) ?: return null
+            val begin = time(paragraph.getAttribute("begin"))
+                ?.let { (it + offsetMs).coerceAtLeast(0L) } ?: return null
             if (text.isEmpty()) return null
             // The paragraph's own end is the only thing that says when the
             // singing stops, so carry it — a break can't be found without it.
-            val end = time(paragraph.getAttribute("end"))?.takeIf { it > begin }
+            val end = time(paragraph.getAttribute("end"))
+                ?.let { (it + offsetMs).coerceAtLeast(0L) }
+                ?.takeIf { it > begin }
             return LyricLine(timeMs = begin, text = text, sungUntilMs = end)
         }
 
         // Prefer the paragraph's own stamp: Apple sets it a hair before the
         // first syllable on lines that open with a soft consonant, and that
         // lead-in is when the line should appear.
-        val begin = time(paragraph.getAttribute("begin")) ?: words.first().startMs
+        val begin = time(paragraph.getAttribute("begin"))
+            ?.let { (it + offsetMs).coerceAtLeast(0L) } ?: words.first().startMs
         return LyricLine(
             timeMs = minOf(begin, words.first().startMs),
             text = words.joinToString(" ") { it.text },
@@ -188,7 +204,12 @@ object TtmlLyrics {
      * Spans marked [BACKGROUND_ROLE] and everything under them go to
      * [backing] instead of [out], which is what keeps the two voices apart.
      */
-    private fun collect(node: Node, out: MutableList<Piece>, backing: MutableList<Piece>) {
+    private fun collect(
+        node: Node,
+        out: MutableList<Piece>,
+        backing: MutableList<Piece>,
+        offsetMs: Long = 0L,
+    ) {
         val children = node.childNodes
         for (i in 0 until children.length) {
             when (val child = children.item(i)) {
@@ -200,11 +221,13 @@ object TtmlLyrics {
                     // span holds its own syllables or is a single timed leaf.
                     val sink = if (role == BACKGROUND_ROLE) backing else out
                     val begin = time(child.getAttribute("begin"))
+                        ?.let { (it + offsetMs).coerceAtLeast(0L) }
                     val end = time(child.getAttribute("end"))
+                        ?.let { (it + offsetMs).coerceAtLeast(0L) }
                     if (begin != null && end != null && !hasTimedChild(child)) {
                         sink += Piece.Timed(child.textContent.orEmpty(), begin, end)
                     } else {
-                        collect(child, sink, backing)
+                        collect(child, sink, backing, offsetMs)
                     }
                 }
                 else -> if (child.nodeType == Node.TEXT_NODE) {
