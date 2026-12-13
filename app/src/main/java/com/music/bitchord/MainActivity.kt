@@ -1246,7 +1246,7 @@ private fun BitChordApp(
         else -> "STANDARD"
     }
     val isDolbyAtmos = qualityTier == "ATMOS"
-
+    
     LaunchedEffect(
         player.song?.videoId,
         player.song?.title,
@@ -1255,7 +1255,7 @@ private fun BitChordApp(
         player.song?.localUri,
         player.durationMs,
         qualityTier,
-        playingFormat != null,
+        playingFormat?.mediaId,
         racingLosslessIds,
         syncedLyricsEnabled,
         lyricsSources,
@@ -1268,8 +1268,8 @@ private fun BitChordApp(
         // 1. ถ้าระบบกำลังแข่งอัปเกรดคุณภาพอยู่ (หน้าต่างอัปเกรดยังไม่หายไป) ให้หยุดรอทันที
         if (!isLocal && song.videoId in racingLosslessIds) return@LaunchedEffect
 
-        // 2. รอจนกว่าสตรีมจะถูกจับได้จริง (playingFormat != null) เพื่อป้องกันการยิงซ้ำซ้อน
-        val isStreamResolved = isLocal || playingFormat != null
+        // 2. รอจนกว่าสตรีมของเพลงปัจจุบันจะถูกจับได้จริง (mediaId ตรงกัน) เพื่อป้องกันการใช้ค่าเก่าจากเพลงก่อนหน้า
+        val isStreamResolved = isLocal || playingFormat?.mediaId == song.videoId
         if (!isStreamResolved) return@LaunchedEffect
 
         val resolvedDurationMs = player.durationMs.takeIf { it > 0L }
