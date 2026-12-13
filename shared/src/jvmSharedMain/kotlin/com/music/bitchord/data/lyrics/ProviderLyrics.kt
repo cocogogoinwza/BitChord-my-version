@@ -25,13 +25,15 @@ object ProviderLyrics {
         return SPATIAL_OFFSET_REGEX.find(rawOrContent)?.groupValues?.getOrNull(1)?.trim()
     }
 
-    fun parse(raw: String): List<LyricLine>? = parseDetailed(raw)?.lines
+    fun parse(raw: String, isDolbyAtmos: Boolean = false): List<LyricLine>? =
+        parseDetailed(raw, isDolbyAtmos)?.lines
 
-    fun parseDetailed(raw: String): DetailedResult? {
+    fun parseDetailed(raw: String, isDolbyAtmos: Boolean = false): DetailedResult? {
         val content = unescapeTtml(unwrap(raw) ?: return null)
         val lines = when {
             content.contains(Regex("""<tt(?:\s|>)""", RegexOption.IGNORE_CASE)) ||
-                content.contains("http://www.w3.org/ns/ttml", ignoreCase = true) -> TtmlLyrics.parse(content)
+                content.contains("http://www.w3.org/ns/ttml", ignoreCase = true) ->
+                TtmlLyrics.parse(content, applySpatialOffset = isDolbyAtmos)
             KaraokeLrc.looksLike(content) -> KaraokeLrc.parse(content)
             content.trimStart().startsWith("<") -> emptyList()
             else -> EnhancedLrc.parse(content).ifEmpty { LrcLib.parseLrc(content) }
