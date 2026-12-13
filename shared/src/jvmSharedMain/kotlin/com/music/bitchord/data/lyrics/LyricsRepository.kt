@@ -172,7 +172,7 @@ object LyricsRepository {
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
         Result(source, lines.withBackgroundVocals())
 
-    private const val IDENTIFY_TIMEOUT_MS = 4_500L
+    private const val IDENTIFY_TIMEOUT_MS = 8_000L
 
     private suspend fun identify(
         cacheKey: String,
