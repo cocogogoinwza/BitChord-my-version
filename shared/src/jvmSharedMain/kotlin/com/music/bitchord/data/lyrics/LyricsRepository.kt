@@ -22,12 +22,12 @@ object LyricsRepository {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSweepJob = AtomicReference<Job?>(null)
 
-        private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
+    private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
 
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
 
-        suspend fun lyrics(
+    suspend fun lyrics(
         videoId: String,
         title: String,
         artist: String,
@@ -102,11 +102,11 @@ object LyricsRepository {
 
         // สั่งให้ซอร์สที่เหลือทั้งหมดทำงานต่อจนครบทุกตัว
         backgroundScope.launch(sweepJob) {
-        racing
-        .filter { it.first != LyricsSource.GENIUS }
-        .forEach { (_, job) ->
-        runCatching { job.await() }
-            }
+            racing
+                .filter { it.first != LyricsSource.GENIUS }
+                .forEach { (_, job) ->
+                    runCatching { job.await() }
+                }
         }
 
         // รอเลือกผู้ชนะอันดับ 1 ส่งกลับไปโชว์บนหน้าจอทันที โดยไม่สั่ง cancel ตัวที่เหลือทิ้ง
@@ -148,12 +148,12 @@ object LyricsRepository {
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
-            LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
+            LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(title, artist, durationMs, album, isrc)
             LyricsSource.BINI_LYRICS ->
-                (hit?.let { BiniLyrics.lyricsFor(it, get) }
+                (hit?.let { BiniLyrics.lyricsFor(it, get, isDolbyAtmos) }
                     ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get, isDolbyAtmos))
                     ?.also { remember(cacheKey, it.isrc) }
                     ?.lines
@@ -172,7 +172,7 @@ object LyricsRepository {
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
         Result(source, lines.withBackgroundVocals())
 
-    private const val IDENTIFY_TIMEOUT_MS = 3_000L
+    private const val IDENTIFY_TIMEOUT_MS = 4_500L
 
     private suspend fun identify(
         cacheKey: String,
