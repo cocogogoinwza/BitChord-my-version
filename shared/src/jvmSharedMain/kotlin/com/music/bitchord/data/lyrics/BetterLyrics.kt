@@ -70,7 +70,7 @@ object BetterLyrics {
 
         val result = withTimeoutOrNull(4500L) {
             for (attempt in attempts) {
-                val response = queryOnce(endpoint, attempt) ?: continue
+                val response = queryOnce(endpoint, attempt, isDolbyAtmos) ?: continue
                 val parsed = response.lines
                 if (parsed.isEmpty()) continue
 
@@ -90,7 +90,7 @@ object BetterLyrics {
         result ?: stereoFallback
     }
 
-    private fun queryOnce(endpoint: String, q: QueryAttempt): QueryResult? {
+    private fun queryOnce(endpoint: String, q: QueryAttempt, isDolbyAtmos: Boolean): QueryResult? {
         val url = endpoint.toHttpUrl().newBuilder()
             .addQueryParameter("s", q.title)
             .addQueryParameter("a", q.artist)
@@ -110,7 +110,7 @@ object BetterLyrics {
             }
         }.getOrNull() ?: return null
 
-        val lines = ProviderLyrics.parse(rawBody) ?: return null
+        val lines = ProviderLyrics.parse(rawBody, isDolbyAtmos) ?: return null
         val hasSpatial = rawBody.contains("spatialOffset", ignoreCase = true)
         return QueryResult(lines, hasSpatial)
     }
