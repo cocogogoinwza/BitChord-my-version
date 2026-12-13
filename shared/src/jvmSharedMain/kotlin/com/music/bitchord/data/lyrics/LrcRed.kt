@@ -23,9 +23,7 @@ import kotlin.math.abs
  * (Operatic Section / 2011 A Cappella Mix)" above the song itself. See [best].
  *
  * Line-synced entries are TTML too (`lrc:timing="Line"`), which [TtmlLyrics]
- * already reads, so one parser covers both. The document's own
- * `<audio lyricOffset>` is ignored, as it is for every Apple TTML here — the
- * stamps are written against the release audio, which is what is playing.
+ * already reads, so one parser covers both.
  */
 object LrcRed {
 
@@ -55,49 +53,74 @@ object LrcRed {
         durationMs: Long,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
+        isDolbyAtmos: Boolean = false,
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
+        var stereoFallback: List<LyricLine>? = null
+
         val known = isrc?.let(::documentUrl)
-        if (known != null) document(known, get)?.let { return@withContext it }
+        if (known != null) {
+            val doc = fetchDocument(known, isDolbyAtmos, get)
+            if (doc != null) {
+                if (!isDolbyAtmos || doc.hasSpatialOffset) return@withContext doc.lines
+                stereoFallback = doc.lines
+            }
+        }
 
         // A known recording lrc.red doesn't have — a local file's tag naming a
         // release it never indexed — still gets a search: the same song is
         // often catalogued under a sibling release's code.
-        val hit = search(title, artist, durationMs) ?: return@withContext null
-        val found = hit.isrc?.let(::documentUrl)?.takeIf { it != known } ?: return@withContext null
-        document(found, get)
+        val candidates = searchCandidates(title, artist, durationMs, get)
+            .mapNotNull { it.isrc?.let(::documentUrl) }
+            .distinct()
+            .filter { it != known }
+
+        val limit = if (isDolbyAtmos) 5 else 1
+        for (url in candidates.take(limit)) {
+            val doc = fetchDocument(url, isDolbyAtmos, get) ?: continue
+            if (!isDolbyAtmos || doc.hasSpatialOffset) {
+                return@withContext doc.lines
+            }
+            if (stereoFallback == null) {
+                stereoFallback = doc.lines
+            }
+        }
+
+        stereoFallback
     }
 
-    private suspend fun document(url: String, get: suspend (String) -> String?): List<LyricLine>? =
-        get(url)?.let(TtmlLyrics::parse)?.takeIf { it.isNotEmpty() }
+    private data class DocumentResult(
+        val lines: List<LyricLine>,
+        val hasSpatialOffset: Boolean,
+    )
 
-    private fun search(title: String, artist: String, durationMs: Long): Hit? {
+    private suspend fun fetchDocument(
+        url: String,
+        isDolbyAtmos: Boolean,
+        get: suspend (String) -> String?,
+    ): DocumentResult? {
+        val raw = get(url) ?: return null
+        val hasSpatial = raw.contains("spatialOffset", ignoreCase = true)
+        val lines = TtmlLyrics.parse(raw, applySpatialOffset = isDolbyAtmos && hasSpatial)
+            .takeIf { it.isNotEmpty() } ?: return null
+        return DocumentResult(lines, hasSpatial)
+    }
+
+    private suspend fun searchCandidates(
+        title: String,
+        artist: String,
+        durationMs: Long,
+        get: suspend (String) -> String?,
+    ): List<Hit> {
         val url = "${BASE}search.json".toHttpUrl().newBuilder()
-            .addQueryParameter("q", "$title $artist".trim())
+            .addQueryParameter("q", "$title$artist".trim())
             .build()
-        val body = lyricsGet(url.toString()) ?: return null
+        val body = get(url.toString()) ?: return emptyList()
         val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
-            ?: return null
-        return best(hits, title, artist, durationMs)
+            ?: return emptyList()
+        return matchingHits(hits, title, artist, durationMs)
     }
 
-    /**
-     * The hit that is this recording, or null if none of them is sure to be.
-     *
-     * A miss here is recoverable — the sources behind this one get their turn —
-     * and the wrong words scrolling in time with the right song is not, so
-     * every test is a requirement rather than a score:
-     *
-     *  - the title, outside its brackets and any " - " suffix, is the same;
-     *  - the words in those brackets that name a different recording
-     *    ([VERSION_WORDS]: live, remix, acoustic…) are the same on both
-     *    sides — "Remastered" and "From 'Aashiqui 2'" don't count;
-     *  - at least one credited artist is shared;
-     *  - the length is within [DURATION_TOLERANCE_SECONDS], when both are known.
-     *
-     * Of the hits that pass, the closest in length wins, and the search's own
-     * rank breaks a tie.
-     */
-    fun best(hits: List<Hit>, title: String, artist: String, durationMs: Long): Hit? {
+    private fun matchingHits(hits: List<Hit>, title: String, artist: String, durationMs: Long): List<Hit> {
         val wantedTitle = coreOf(title)
         val wantedVersion = versionOf(title)
         val wantedArtists = artistsOf(artist)
@@ -115,8 +138,14 @@ object LrcRed {
                     (wantedArtists.isEmpty() || artistsOf(hit.artist.orEmpty()).any { it in wantedArtists }) &&
                     distance(hit) <= DURATION_TOLERANCE_SECONDS
             }
-            .minByOrNull(::distance)
+            .sortedBy(::distance)
     }
+
+    /**
+     * The hit that is this recording, or null if none of them is sure to be.
+     */
+    fun best(hits: List<Hit>, title: String, artist: String, durationMs: Long): Hit? =
+        matchingHits(hits, title, artist, durationMs).firstOrNull()
 
     /** "Song (Live) - 2011 Remaster" → "song". */
     private fun coreOf(title: String): String =
