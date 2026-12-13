@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -27,8 +28,22 @@ object LyricsRepository {
 
     private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
 
+    private val INDEX_NOISE_TAG = Regex(
+        """[\(\[]\s*(?:taylor's version|from the vault|feat\..*?|ft\..*?|deluxe|explicit|dolby atmos|spatial audio)\s*[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    @Volatile
+    private var cachedGitHubIndex: Map<String, String>? = null
+
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
+
+    private fun String.normalizeIndexKey(): String =
+        lowercase()
+            .replace(INDEX_NOISE_TAG, "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
 
     suspend fun lyrics(
         videoId: String,
@@ -148,7 +163,7 @@ object LyricsRepository {
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
-            LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(isrc, isDolbyAtmos, get)
+            LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(title, artist, isrc, isDolbyAtmos, get)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
@@ -170,22 +185,54 @@ object LyricsRepository {
         return found?.takeUnless(KuGou::isInstrumentalNotice)
     }
 
+    private suspend fun resolveIsrcFromIndex(
+        title: String,
+        artist: String,
+        get: suspend (String) -> String?,
+    ): String? {
+        val index = cachedGitHubIndex ?: run {
+            val raw = runCatching { get("$GITHUB_TTML_BASE/index.json") }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val parsed = runCatching {
+                val obj = JSONObject(raw)
+                buildMap {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k)
+                        if (v.isNotBlank()) put(k, v)
+                    }
+                }
+            }.getOrNull() ?: return null
+            cachedGitHubIndex = parsed
+            parsed
+        }
+
+        val tKey = title.normalizeIndexKey()
+        val aKey = artist.normalizeIndexKey()
+        return index["$tKey|$aKey"] ?: index[tKey]
+    }
+
     private suspend fun fetchFromPersonalGitHub(
+        title: String,
+        artist: String,
         isrc: String?,
         isDolbyAtmos: Boolean,
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
-        val cleanIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val resolvedIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+            ?: resolveIsrcFromIndex(title, artist, get)?.trim()?.uppercase()
+            ?: return null
 
         val candidates = if (isDolbyAtmos) {
             listOf(
-                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
-                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
+                "$GITHUB_TTML_BASE/${resolvedIsrc}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$resolvedIsrc.ttml",
             )
         } else {
             listOf(
-                "$GITHUB_TTML_BASE/$cleanIsrc.ttml",
-                "$GITHUB_TTML_BASE/${cleanIsrc}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$resolvedIsrc.ttml",
+                "$GITHUB_TTML_BASE/${resolvedIsrc}_atmos.ttml",
             )
         }
 
