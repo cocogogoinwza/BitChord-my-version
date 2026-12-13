@@ -121,8 +121,8 @@ object BiniLyrics {
             "syllable" in type || "word" in type
         }
 
-        // เช็กแค่ 2 อันดับแรกที่ซิงก์ระดับคำ ก็เพียงพอและไม่หน่วงเครื่อง
-        for (hit in sorted.take(2)) {
+        // เช็กสูงสุด 5 อันดับแรกที่ซิงก์ระดับคำ เผื่อมีหลายเวอร์ชัน (Explicit / Deluxe / Atmos) ซ้อนกัน
+        for (hit in sorted.take(5)) {
             val singleCheck = listOf(
                 LrcRed.Hit(isrc = hit.isrc, title = hit.trackName, artist = hit.artistName, duration = hit.duration?.toDouble())
             )
@@ -182,10 +182,12 @@ object BiniLyrics {
     suspend fun lyricsFor(
         hit: Hit,
         get: suspend (String) -> String? = { lyricsGet(it) },
+        isDolbyAtmos: Boolean = false,
     ): Match? = withContext(Dispatchers.IO) {
         val document = hit.lyricsUrl?.takeIf { it.isNotBlank() } ?: return@withContext null
         val ttml = fetchTtmlCached(document, get) ?: return@withContext null
-        val lines = TtmlLyrics.parse(ttml).takeIf { it.isNotEmpty() } ?: return@withContext null
+        val lines = TtmlLyrics.parse(ttml, applySpatialOffset = isDolbyAtmos)
+            .takeIf { it.isNotEmpty() } ?: return@withContext null
         Match(hit.isrc?.takeIf { it.isNotBlank() }, lines)
     }
 
@@ -197,7 +199,8 @@ object BiniLyrics {
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
         isDolbyAtmos: Boolean = false,
-    ): Match? = identify(title, artist, durationMs, album, isrc, isDolbyAtmos)?.let { lyricsFor(it, get) }
+    ): Match? = identify(title, artist, durationMs, album, isrc, isDolbyAtmos)
+        ?.let { lyricsFor(it, get, isDolbyAtmos) }
 
     private data class SearchAttempt(
         val title: String,
