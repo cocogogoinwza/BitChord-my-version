@@ -58,7 +58,7 @@ jobs:
       run: chmod +x gradlew
 
     - name: Build Signed Prod Release APK (Phone Only)
-      run: ./gradlew :app:assembleProdRelease
+      run: ./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
