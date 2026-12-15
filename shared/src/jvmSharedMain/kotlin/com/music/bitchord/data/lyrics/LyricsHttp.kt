@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit
 
 private const val LYRICS_TIMEOUT_SECONDS = 12L
 
-internal const val LYRICS_AGENT = "BitChord (https://github.com/bitchord)"
+internal const val LYRICS_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 val lyricsJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
