@@ -207,10 +207,10 @@ object LyricsRepository {
             cachedGitHubIndex = parsed
             parsed
         }
-
+ 
         val tKey = title.normalizeIndexKey()
         val aKey = artist.normalizeIndexKey()
-        return index["$tKey|$aKey"] ?: index[tKey]
+        return index["$tKey|$aKey"]
     }
 
     private suspend fun tryLoadGitHubTtml(
@@ -261,7 +261,7 @@ object LyricsRepository {
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
         Result(source, lines.withBackgroundVocals())
 
-    private const val IDENTIFY_TIMEOUT_MS = 8_000L
+    private const val IDENTIFY_TIMEOUT_MS = 3_000L
 
     private suspend fun identify(
         cacheKey: String,
