@@ -54,6 +54,7 @@ jobs:
         with:
           name: bitchord-dev-debug
           path: app/build/outputs/apk/dev/debug/*.apk
+          retention-days: 1
 
       - name: Upload test reports
         if: failure()
@@ -61,6 +62,7 @@ jobs:
         with:
           name: android-test-reports
           path: app/build/reports/tests/
+          retention-days: 1
 
   backend:
     name: Backend · Go
