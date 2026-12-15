@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-prod-release:
     runs-on: ubuntu-latest
@@ -32,6 +35,7 @@ jobs:
           STORE_PASS="${{ secrets.KEYSTORE_PASSWORD }}"
           KEY_ALIAS="${{ secrets.KEY_ALIAS }}"
           KEY_PASS="${{ secrets.KEY_PASSWORD }}"
+          keytool -list -keystore bitchord-release.jks -storepass "$STORE_PASS" -alias "$KEY_ALIAS" > /dev/null
         else
           keytool -genkeypair -v \
             -keystore bitchord-release.jks \
@@ -39,12 +43,12 @@ jobs:
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
-            -storepass bitchord123 \
-            -keypass bitchord123 \
+            -storepass bitchord1989 \
+            -keypass bitchord1989 \
             -dname "CN=BitChord, OU=Dev, O=BitChord, L=BKK, S=BKK, C=TH"
-          STORE_PASS="bitchord123"
+          STORE_PASS="bitchord1989"
           KEY_ALIAS="bitchord"
-          KEY_PASS="bitchord123"
+          KEY_PASS="bitchord1989"
         fi
 
         {
@@ -60,10 +64,9 @@ jobs:
     - name: Build Signed Prod Release APK (Phone Only)
       run: ./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false
 
-    - name: Upload APK Artifact
-      uses: actions/upload-artifact@v4
+    - name: Upload APK to GitHub Releases
+      uses: softprops/action-gh-release@v2
       with:
-        name: bitchord-prod-release-signed
-        path: app/build/outputs/apk/prod/release/*.apk
-        retention-days: 3
-        if-no-files-found: error
+        tag_name: latest-build
+        name: BitChord Latest Release
+        files: app/build/outputs/apk/prod/release/*.apk
