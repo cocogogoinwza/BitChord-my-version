@@ -25,8 +25,7 @@ import kotlin.math.abs
  * Line-synced entries are TTML too (`lrc:timing="Line"`), which [TtmlLyrics]
  * already reads, so one parser covers both.
  */
-    private const val BASE = "https://lrclib.net/api"
-    private const val AGENT = LYRICS_AGENT
+    object LrcRed {
 
     private const val BASE = "https://lrc.red/"
 
