@@ -65,4 +65,5 @@ jobs:
       with:
         name: bitchord-prod-release-signed
         path: app/build/outputs/apk/prod/release/*.apk
+        retention-days: 3
         if-no-files-found: error
