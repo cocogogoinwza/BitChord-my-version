@@ -12008,7 +12008,7 @@ class PlaybackService : MediaLibraryService() {
         const val FAR_BUFFER_MS = 15 * 60 * 1000
 
         /** ~6 minutes at 160kbps: a whole track, for all but the longest. */
-        const val FAR_BUFFER_BYTES = 8 * 1024 * 1024
+        const val FAR_BUFFER_BYTES = 64 * 1024 * 1024
 
         /**
          * A short nudge backwards, and no more: this shares the byte ceiling
