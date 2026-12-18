@@ -254,9 +254,6 @@ object LyricsRepository {
     private const val GITHUB_TTML_BASE =
         "https://raw.githubusercontent.com/cocogogoinwza/my-atmos-lyrics/main"
 
-    /** Scope แยกสำหรับให้ซอร์สที่เหลือค้นหาต่อในพื้นหลังจนครบโดยไม่หน่วงหน้าจอ */
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeSweepJob = AtomicReference<Job?>(null)
 
     private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
 
