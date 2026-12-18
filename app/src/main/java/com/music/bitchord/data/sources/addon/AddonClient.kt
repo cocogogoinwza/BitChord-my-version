@@ -14,7 +14,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 /**
@@ -188,6 +190,31 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * `auto` is not an offer but an override, and the addon answers with the
      * Atmos sibling of the very row that was chosen over it.
      */
+    suspend fun prefetch(
+        trackIds: List<String>,
+        tier: String = "LOSSLESS",
+        stereoOnly: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val ids = trackIds.filter { it.isNotBlank() }.distinct().take(3)
+        if (ids.isEmpty()) return@withContext
+        runCatching {
+            val params = settingsFor(tier, stereoOnly)
+            val url = endpoint(listOf("prefetch"), params)
+            val json = ids.joinToString(",", "{\"track_ids\":[", "]}") {
+                "\"" + it.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+            }
+            val auth = if (authRequired) authHeaders(url, rejectedToken = null) else emptyMap()
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .apply { auth.forEach { (k, v) -> header(k, v) } }
+                .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { }
+        }
+    }
+
     suspend fun stream(trackId: String, tier: String, stereoOnly: Boolean = false): Result<AddonStream> {
         val params = settingsFor(tier, stereoOnly)
         return streams.get(

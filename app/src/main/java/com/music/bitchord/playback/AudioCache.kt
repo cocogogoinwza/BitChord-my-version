@@ -1408,6 +1408,18 @@ object AudioCache {
         // read-ahead for those is a separate job, and their servers are
         // typically a good deal closer than googlevideo anyway.
         //
+        val addonGroups = mediaIds
+            .mapNotNull { SourceRegistry.parseTrackKey(it) }
+            .groupBy({ it.first }, { it.second })
+        if (addonGroups.isNotEmpty()) {
+            scope.launch {
+                addonGroups.forEach { (configId, ids) ->
+                    val addon = SourceRegistry.instance(configId) as? com.music.bitchord.data.sources.AddonSource
+                        ?: return@forEach
+                    runCatching { addon.prefetch(ids.take(3)) }
+                }
+            }
+        }
         val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null }
             // A track already on disk needs no reading ahead, and read-ahead
             // speaks only to googlevideo: warming one would spend mobile data

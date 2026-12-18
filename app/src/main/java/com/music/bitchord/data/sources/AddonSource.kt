@@ -44,6 +44,10 @@ class AddonSource(
     /** Holds the pick for this instance's life: changing it is an edit, and [SourceRegistry] rebuilds on one. */
     private val client = AddonClient(config.baseUrl, config.pickedQuality)
 
+    suspend fun prefetch(trackIds: List<String>) {
+        client.prefetch(trackIds)
+    }
+
     /**
      * Rows this addon has recently handed over, by their own track id.
      *
