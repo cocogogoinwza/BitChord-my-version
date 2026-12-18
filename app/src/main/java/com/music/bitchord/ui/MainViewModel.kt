@@ -50,6 +50,7 @@ import com.music.bitchord.data.model.Account
 import com.music.bitchord.data.model.AccountChannel
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.DetailPage
+import com.music.bitchord.data.model.HomeChip
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.withoutRepeatsOf
 import com.music.bitchord.data.model.LibraryPage
@@ -141,6 +142,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Titles already on screen, so a later page can't repeat a shelf. */
     private val homeSeenTitles = mutableSetOf<String>()
+
+    /**
+     * YouTube Music's chips across the top of Home (Energize, Workout,
+     * Relax…), from the unfiltered feed. Declared ahead of [init] with the
+     * rest of Home's state, which [loadHome] reaches synchronously.
+     */
+    private val _homeChips = MutableStateFlow<List<HomeChip>>(emptyList())
+    val homeChips: StateFlow<List<HomeChip>> = _homeChips.asStateFlow()
+
+    /** The chip Home is narrowed to, or null for the whole feed. */
+    private val _selectedHomeChip = MutableStateFlow<HomeChip?>(null)
+    val selectedHomeChip: StateFlow<HomeChip?> = _selectedHomeChip.asStateFlow()
+
+    /**
+     * The selected chip's own feed. It stands beside [home] rather than
+     * replacing it, so leaving the chip puts the whole feed back as it was,
+     * scrolled-in pages and all, without asking again.
+     */
+    private val _homeChipFeed = MutableStateFlow<UiState<List<HomeShelf>>>(UiState.Loading)
+    val homeChipFeed: StateFlow<UiState<List<HomeShelf>>> = _homeChipFeed.asStateFlow()
+    private var homeChipContinuation: String? = null
+    private val homeChipSeenTitles = mutableSetOf<String>()
+    private val _homeChipLoadingMore = MutableStateFlow(false)
+    val homeChipLoadingMore: StateFlow<Boolean> = _homeChipLoadingMore.asStateFlow()
+    private var homeChipJob: Job? = null
 
     private val _homeLoadingMore = MutableStateFlow(false)
 
@@ -354,10 +380,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val lyricsProviderStates: StateFlow<Map<LyricsSource, LyricsProviderState>> =
         _lyricsProviderStates.asStateFlow()
 
-    private val _lyricsProviderPreviews = MutableStateFlow<Map<LyricsSource, LyricsProviderPreview>>(emptyMap())
-    val lyricsProviderPreviews: StateFlow<Map<LyricsSource, LyricsProviderPreview>> =
-        _lyricsProviderPreviews.asStateFlow()
-
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
@@ -367,8 +389,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val artist: String,
         val durationMs: Long,
         val album: String?,
-        val isDolbyAtmos: Boolean = false,
-        val qualityTier: String = "STANDARD",
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -393,7 +413,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * is on disk — and one that fails outright with the connection off, which
      * is what made a downloaded song show nothing offline.
      */
-    
     fun loadLyrics(
         videoId: String,
         title: String,
@@ -401,9 +420,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long,
         album: String? = null,
         localUri: String? = null,
-        isDolbyAtmos: Boolean = false,
-        qualityTier: String = "STANDARD",
-        isStreamResolved: Boolean = true,
     ) {
         val sources = if (AppSettings.syncedLyrics.value) {
             AppSettings.lyricsSources.value
@@ -411,51 +427,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             emptySet()
         }
         val key = lyricsLookupKey(
-            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value, qualityTier, isDolbyAtmos,
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
         )
         if (lyricsFor == key) return
+        // The duration lands a beat after the track, and a database match needs
+        // it. Turned away here rather than inside the job below: claiming the
+        // lookup first and giving it up asynchronously means the very re-trigger
+        // that carries the duration can arrive while the claim still stands, be
+        // dropped as a duplicate, and leave the track marked as being looked up
+        // by nobody — which is what left a paused track loading for ever, since
+        // pausing is when the duration is most likely to arrive a frame late.
         if (localUri == null && durationMs <= 0L) return
-
-        // Quality Gate: ถ้าระบบกำลังรอสลับสตรีมเริ่มต้น ให้รอสตรีมนิ่งก่อน
-        if (localUri == null && !isStreamResolved) return
-
-        // เช็กว่าเป็นการเปลี่ยนคุณภาพกลางคัน (ทั้งอัปเกรดและดาวน์เกรด) ของเพลงเดิมหรือไม่
-        val isHotSwap = currentLyricsRequest?.videoId == videoId && !_lyrics.value.isNullOrEmpty()
-        val previousProviderStates = if (isHotSwap) _lyricsProviderStates.value else emptyMap()
-        val previousProviderResults = if (isHotSwap) lyricsProviderResults.toMap() else emptyMap()
-        val previousProviderPreviews = if (isHotSwap) _lyricsProviderPreviews.value else emptyMap()
-
         lyricsFor = key
         lyricsGeneration += 1
         val generation = lyricsGeneration
-        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isDolbyAtmos, qualityTier)
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album)
         selectedLyricsSource = null
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
-        _lyricsProviderPreviews.value = emptyMap()
         _lyricsProviderStates.value =
             LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
-
-        if (!isHotSwap) {
-            _lyrics.value = null
-            _lyricsSource.value = null
-        }
-
+        _lyrics.value = null
+        _lyricsSource.value = null
         lyricsJob?.cancel()
         if (sources.isEmpty()) {
+            // Switched off, or every source unticked. Nothing to look up, and
+            // nothing to say about it — the player drops the lyric strip
+            // rather than reporting a track with no lyrics.
             _lyricsChecked.value = true
             return
         }
-        if (!isHotSwap) {
-            _lyricsChecked.value = false
-        }
-
+        _lyricsChecked.value = false
         lyricsJob = viewModelScope.launch {
+            // The file first, and without the duration gate below: a length is
+            // only needed to *match* a track against a stranger's database, and
+            // nothing is being matched here — these lyrics were written into
+            // this exact file, for this exact recording.
+            // Plain words from the file: shown at once, but they only stand in
+            // until a source answers with timing. Most taggers store lyrics
+            // untimed (an MP3's USLT nearly always is), and ending the lookup
+            // on them would cost every such file the synced lyrics it got
+            // before the file's own words were read at all.
             var embeddedPlain: List<LyricLine>? = null
             if (localUri != null) {
                 EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
                     _lyrics.value = embedded
+                    // No source to name: what the file records is the lyrics,
+                    // not which of the eight services they came from months ago.
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
                     if (EmbeddedLyrics.isSynced(embedded)) return@launch
@@ -463,20 +482,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (durationMs <= 0L) {
+                // Duration arrives a beat after the track does; wait for it.
                 lyricsFor = null
                 return@launch
             }
             val found = LyricsRepository.lyrics(
-                videoId = videoId,
-                title = title,
-                artist = artist,
-                durationMs = durationMs,
-                album = album,
-                sources = sources,
-                order = AppSettings.lyricsSourceOrder.value,
-                prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
-                isDolbyAtmos = isDolbyAtmos,
-                qualityTier = qualityTier,
+                videoId, title, artist, durationMs, album, sources,
+                AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
                 onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
                     providerFinished(generation, source, result)
@@ -484,28 +496,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
             val picked = selectedLyricsSource?.let(lyricsProviderResults::get)
+            // The file's own words beat a stranger's untimed copy; only timing,
+            // or a provider the listener picked by hand, displaces them.
             val selected = picked
                 ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
-
-            if (isHotSwap) {
-                if (selected != null && selected.lines.isNotEmpty()) {
-                    _lyrics.value = selected.lines
-                    _lyricsSource.value = selected.source
-                } else {
-                    // ถ้า tier ใหม่หาไม่เจอ ให้คืนค่าสถานะและพรีวิวเดิมกลับคืนมาด้วย
-                    lyricsProviderResults.clear()
-                    lyricsProviderResults.putAll(previousProviderResults)
-                    _lyricsProviderStates.value = previousProviderStates
-                    _lyricsProviderPreviews.value = previousProviderPreviews
-                }
+            if (selected == null && embeddedPlain != null) {
+                _lyrics.value = embeddedPlain
+                _lyricsSource.value = null
             } else {
-                if (selected == null && embeddedPlain != null) {
-                    _lyrics.value = embeddedPlain
-                    _lyricsSource.value = null
-                } else {
-                    _lyrics.value = selected?.lines
-                    _lyricsSource.value = selected?.source
-                }
+                _lyrics.value = selected?.lines
+                _lyricsSource.value = selected?.source
             }
             _lyricsChecked.value = true
         }
@@ -534,16 +534,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** โหลดเนื้อเพลงของซอร์สนั้นมาทำพรีวิวเมื่อผู้ใช้กดกางลูกศร โดยยังไม่สลับเนื้อเพลงหลักทันที */
-    fun requestLyricsPreview(source: LyricsSource) {
-        val request = currentLyricsRequest ?: return
-        val state = _lyricsProviderStates.value[source]
-        if (state == LyricsProviderState.NOT_FETCHED || state == null) {
-            fetchLyricsProvider(request, lyricsGeneration, source)
-        }
-    }
-
-                    private fun fetchLyricsProvider(
+    private fun fetchLyricsProvider(
         request: LyricsRequest,
         generation: Long,
         source: LyricsSource,
@@ -559,18 +550,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 sources = setOf(source),
                 order = listOf(source),
                 prioritizeSyllableSync = false,
-                isDolbyAtmos = request.isDolbyAtmos,
-                qualityTier = request.qualityTier,
                 onSourceStarted = { provider -> providerStarted(generation, provider) },
                 onSourceResult = { provider, result ->
                     providerFinished(generation, provider, result)
                 },
                 onSourceCancelled = { provider -> providerCancelled(generation, provider) },
-                cancelPreviousSweep = false,
             )
         }
     }
-    
+
     private fun providerStarted(generation: Long, source: LyricsSource) {
         if (generation != lyricsGeneration) return
         _lyricsProviderStates.update { it + (source to LyricsProviderState.FETCHING) }
@@ -588,54 +576,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         lyricsProviderResults[source] = result
         _lyricsProviderStates.update { it + (source to LyricsProviderState.FOUND) }
-        currentLyricsRequest?.let { req ->
-            _lyricsProviderPreviews.update { it + (source to buildLyricsPreview(req, source, result.lines)) }
-        }
         if (selectedLyricsSource == source) showLyricsResult(result)
-    }
-
-    private fun buildLyricsPreview(
-        request: LyricsRequest,
-        source: LyricsSource,
-        lines: List<LyricLine>,
-    ): LyricsProviderPreview {
-        val headerParts = listOfNotNull(
-            request.title.takeIf { it.isNotBlank() },
-            request.album?.takeIf { it.isNotBlank() },
-            request.artist.takeIf { it.isNotBlank() },
-        )
-        val totalSec = (request.durationMs / 1000L).coerceAtLeast(0L)
-        val durationStr = String.format(Locale.US, "%d:%02d", totalSec / 60, totalSec % 60)
-
-        val hasWordSync = lines.any { it.isWordSynced }
-        val hasLineSync = lines.any { it.timeMs > 0L }
-        val syncLabel = when {
-            hasWordSync -> "Word-synced lyrics"
-            hasLineSync -> "Line-synced lyrics"
-            else -> "Plain lyrics"
-        }
-
-        val sampleLines = lines
-            .filter { it.text.isNotBlank() }
-            .take(5)
-            .map { line ->
-                if (line.timeMs > 0L || hasLineSync) {
-                    val m = (line.timeMs / 1000L) / 60L
-                    val s = (line.timeMs / 1000L) % 60L
-                    val cs = (line.timeMs % 1000L) / 10L
-                    String.format(Locale.US, "[%02d:%02d.%02d] %s", m, s, cs, line.text)
-                } else {
-                    line.text
-                }
-            }
-
-        return LyricsProviderPreview(
-            trackHeader = headerParts.joinToString(" - "),
-            durationText = durationStr,
-            syncTypeLabel = syncLabel,
-            isWordSynced = hasWordSync || source.wordSynced,
-            previewLines = sampleLines,
-        )
     }
 
     private fun providerCancelled(generation: Long, source: LyricsSource) {
@@ -814,6 +755,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val previous = likeStatusOf(videoId)
         if (previous == status) return
         LikeState.set(videoId, status)
+        com.music.bitchord.connect.LanConnect.announceLike(videoId, status)
         viewModelScope.launch {
             YtMusicRepository.rate(videoId, status).fold(
                 onSuccess = {
@@ -828,6 +770,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onFailure = {
                     LikeState.set(videoId, previous)
+                    com.music.bitchord.connect.LanConnect.announceLike(videoId, previous)
                 },
             )
         }
@@ -1320,24 +1263,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val name = title.trim().ifBlank { text(R.string.new_playlist) }
         viewModelScope.launch {
             if (authStore.isSignedIn) {
-                val initialBatch = videoIds.take(50)
+                val batches = playlistImportBatches(videoIds)
                 YtMusicRepository.createPlaylist(
                     title = name,
                     privacy = privacy,
-                    videoIds = initialBatch,
+                    videoIds = batches.firstOrNull().orEmpty(),
                 ).fold(
                     onSuccess = { playlistId ->
-                        if (videoIds.size > 50) {
-                            videoIds.drop(50).chunked(50).forEach { chunk ->
-                                YtMusicRepository.addToPlaylist(playlistId, chunk)
-                            }
+                        batches.drop(1).forEach { chunk ->
+                            YtMusicRepository.addToPlaylist(playlistId, chunk)
                         }
                         setPlaylistOwned("VL$playlistId", true)
                         libraryStale = true
                         val created = UserPlaylist(
                             playlistId = playlistId,
                             title = name,
-                            subtitle = "${videoIds.size} songs",
+                            subtitle = "${batches.sumOf { it.size }} songs",
                             thumbnailUrl = null,
                         )
                         _playlists.value = listOf(created) +
@@ -1418,6 +1359,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * it just can't offer to take it back out yet.
      */
     fun addSuggestedSong(browseId: String, song: Song) {
+        // The app's own playlist: kept on the device, so no account and no
+        // request — just the same two halves as below.
+        if (com.music.bitchord.data.spotify.LocalPlaylistStore.getPlaylist(browseId) != null) {
+            com.music.bitchord.data.spotify.LocalPlaylistStore.addSong(browseId, song)
+            _detailStack.value = _detailStack.value.map { page ->
+                if (page.browseId != browseId) page
+                else page.copy(suggestedSongs = page.suggestedSongs.filterNot { it.videoId == song.videoId })
+            }
+            appendToOpenPlaylist(browseId, song, null)
+            return
+        }
         if (!requireSignIn()) return
         val playlistId = browseId.removePrefix("VL")
         viewModelScope.launch {
@@ -1820,7 +1772,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _refreshing.value = _refreshing.value + feed
         viewModelScope.launch {
             when (feed) {
-                Feed.HOME -> refreshHome(identity)
+                // A chip's feed refreshes on its own; the whole feed waits
+                // underneath, as it was, until the chip is left.
+                Feed.HOME -> _selectedHomeChip.value?.let { fetchHomeChip(it, identity, keepShown = true) }
+                    ?: refreshHome(identity)
                 Feed.EXPLORE -> fetchExplore()
                 Feed.LIBRARY -> fetchLibrary(identity)
                 Feed.MIXES -> fetchMixes(identity)
@@ -1950,6 +1905,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _home.value = UiState.Loading
         homeContinuation = null
         homeSeenTitles.clear()
+        // A new listener, or a retry: start from the whole feed again.
+        clearHomeChip()
         _homeLoadingMore.value = false
         _homeRecentlyPlayedLoading.value = _signedIn.value
         // The core feed plus one browse per supplement. Recently played is left
@@ -1964,6 +1921,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         .onSuccess { feed ->
                             if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
                             homeContinuation = feed.continuation
+                            if (feed.chips.isNotEmpty()) _homeChips.value = feed.chips
                             publishHomeShelves(feed.shelves)
                         }
                         .onFailure { failure ->
@@ -2030,18 +1988,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             _topPicksLoading.value = _topPicks.value == null
-            val picks = buildTopPicks()?.takeIf { it.isNotEmpty() }
+            val built = buildTopPicks(stored)
             if (identity != listenerKey()) return@launch
             _topPicksLoading.value = false
-            if (picks == null) {
+            if (built == null || built.picks.isEmpty()) {
                 if (_topPicks.value == null) _topPicks.value = emptyList()
                 return@launch
             }
-            _topPicks.value = picks
+            _topPicks.value = built.picks
             topPicksSlotShown = slot
             withContext(Dispatchers.IO) {
                 runCatching {
-                    file.writeText(TopPicks.encode(TopPicks.Stored(identity, slot, picks, AppleArtistPhotos.snapshot())))
+                    file.writeText(
+                        TopPicks.encode(
+                            TopPicks.Stored(
+                                listener = identity,
+                                day = slot,
+                                picks = built.picks,
+                                photos = AppleArtistPhotos.snapshot(),
+                                affinity = built.affinity,
+                                recent = built.recent,
+                            ),
+                        ),
+                    )
                 }
             }
         }
@@ -2065,13 +2034,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun topPicksSlot(now: LocalDateTime = LocalDateTime.now()): String =
         "${now.toLocalDate()}T%02d".format(now.hour)
 
-    private suspend fun buildTopPicks(): List<TopPick>? {
+    private suspend fun buildTopPicks(stored: TopPicks.Stored?): TopPicks.Build? {
         // Home's first page may already hold the account's mixes; give it a
         // moment to land so the builder reads them off it instead of asking.
         val shelves = withTimeoutOrNull(8_000L) { _home.first { it !is UiState.Loading } }
             .let { (it as? UiState.Success)?.data.orEmpty() }
         return try {
-            TopPicks.build(shelves, localTaste())
+            TopPicks.build(
+                homeShelves = shelves,
+                local = localTaste(),
+                // What the last row learned and showed: taste reinforced, and
+                // familiar names rotating behind fresher ones.
+                affinity = stored?.affinity.orEmpty(),
+                recent = stored?.recent.orEmpty(),
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2088,6 +2064,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             artists = month.artists.take(10).map { ArtistRef(name = it.title, browseId = it.browseId) },
             songs = month.songs.take(5).map { it.song },
             genres = month.genres.take(3).map { it.title },
+            artistPlays = month.artists.mapNotNull { entry ->
+                entry.browseId?.let { it to entry.plays }
+            }.toMap(),
         )
     }
 
@@ -2129,6 +2108,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         YtMusicRepository.home().onSuccess { feed ->
             if (identity != listenerKey()) return@onSuccess
             homeContinuation = feed.continuation
+            if (feed.chips.isNotEmpty()) _homeChips.value = feed.chips
             homeSeenTitles.clear()
             val shelves = feed.shelves.withoutRepeatsOf(emptyList())
                 .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
@@ -2163,6 +2143,85 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (identity == listenerKey()) _homeLoadingMore.value = false
+        }
+    }
+
+    /**
+     * Narrows Home to [chip], or back to the whole feed for null. Picking the
+     * chip already shown asks for its feed again, which is also its retry.
+     */
+    fun selectHomeChip(chip: HomeChip?) {
+        if (chip == null) {
+            clearHomeChip()
+            return
+        }
+        _selectedHomeChip.value = chip
+        homeChipJob?.cancel()
+        val identity = listenerKey()
+        homeChipJob = viewModelScope.launch { fetchHomeChip(chip, identity, keepShown = false) }
+    }
+
+    private fun clearHomeChip() {
+        homeChipJob?.cancel()
+        homeChipJob = null
+        _selectedHomeChip.value = null
+        _homeChipFeed.value = UiState.Loading
+        homeChipContinuation = null
+        homeChipSeenTitles.clear()
+        _homeChipLoadingMore.value = false
+    }
+
+    /**
+     * Fetches [chip]'s first page. [keepShown] leaves the current page up
+     * while it loads (a pull to refresh) and keeps it if the request fails.
+     */
+    private suspend fun fetchHomeChip(chip: HomeChip, identity: String?, keepShown: Boolean) {
+        if (!keepShown) {
+            _homeChipFeed.value = UiState.Loading
+            homeChipContinuation = null
+            _homeChipLoadingMore.value = false
+        }
+        val result = YtMusicRepository.home(chip.params)
+        if (identity != listenerKey() || _selectedHomeChip.value != chip) return
+        result
+            .onSuccess { feed ->
+                homeChipSeenTitles.clear()
+                val shelves = feed.shelves.withoutRepeatsOf(emptyList())
+                    .filter { homeChipSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
+                homeChipContinuation = feed.continuation.takeIf { shelves.isNotEmpty() }
+                _homeChipFeed.value = if (shelves.isNotEmpty() || !keepShown) {
+                    UiState.Success(shelves)
+                } else {
+                    _homeChipFeed.value
+                }
+            }
+            .onFailure { failure ->
+                if (!keepShown || _homeChipFeed.value !is UiState.Success) {
+                    _homeChipFeed.value = UiState.Error(failure.friendly())
+                }
+            }
+    }
+
+    /** [loadMoreHome] for the selected chip's feed. */
+    fun loadMoreHomeChip() {
+        val chip = _selectedHomeChip.value ?: return
+        val token = homeChipContinuation ?: return
+        if (_homeChipLoadingMore.value) return
+        val identity = listenerKey()
+        _homeChipLoadingMore.value = true
+        homeChipJob = viewModelScope.launch {
+            try {
+                YtMusicRepository.moreHome(token).onSuccess { feed ->
+                    if (identity != listenerKey() || _selectedHomeChip.value != chip) return@onSuccess
+                    val existing = (_homeChipFeed.value as? UiState.Success)?.data.orEmpty()
+                    val added = feed.shelves.withoutRepeatsOf(existing)
+                        .filter { homeChipSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
+                    homeChipContinuation = feed.continuation.takeIf { added.isNotEmpty() }
+                    if (added.isNotEmpty()) _homeChipFeed.value = UiState.Success(existing + added)
+                }
+            } finally {
+                if (_selectedHomeChip.value == chip) _homeChipLoadingMore.value = false
+            }
         }
     }
 
@@ -3006,6 +3065,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var more: String? = null
             /** Tracks YouTube offers to round the playlist out — see [DetailPage.suggestedSongs]. */
             var suggested: List<Song> = emptyList()
+            /** Whether the signed-in account made this playlist, when the page said. */
+            var owned: Boolean? = null
             /** Whether this release is already saved — see [DetailPage.library]. */
             var library: LibraryState? = null
             /** YouTube's own "About" blurb — see [DetailPage.description]. */
@@ -3080,6 +3141,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             // so its own menu never has to go and ask. Recorded
                             // even when the listing came back empty.
                             page.owned?.let { setPlaylistOwned(browseId, it) }
+                            owned = page.owned
                             // Only for the caller that had nothing: a card's own
                             // title is what the user just tapped, and must not
                             // be swapped for the header's wording underneath them.
@@ -3138,6 +3200,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Only once the first page is on screen: [fillIn] appends to it,
             // and has nothing to append to before this.
             more?.let { fillIn(browseId, it, thumbnailUrl ?: artwork) }
+
+            // A playlist the user can add to gets suggestions even where
+            // YouTube offered none. YouTube's own arrive after the last page
+            // of a long playlist (see [fillIn]), so a playlist still filling
+            // in is given the chance to bring them first.
+            val editable = state is UiState.Success && suggested.isEmpty() && (
+                localPlaylist != null ||
+                    (resolved == BrowseType.PLAYLIST && (owned ?: _playlistOwned.value[browseId]) == true)
+                )
+            if (editable) {
+                fillInJobs[browseId]?.join()
+                suggestFor(browseId)
+            }
+        }
+    }
+
+    /**
+     * Fills in [DetailPage.suggestedSongs] for the open page at [browseId]
+     * from YouTube Music's radio for its own tracks — see
+     * [com.music.bitchord.data.PlaylistSuggestions]. Leaves a page that has
+     * suggestions already, YouTube's own included, as it is.
+     */
+    private fun suggestFor(browseId: String) {
+        val page = _detailStack.value.lastOrNull { it.browseId == browseId } ?: return
+        if (page.suggestedSongs.isNotEmpty()) return
+        val songs = (page.songs as? UiState.Success)?.data ?: return
+        viewModelScope.launch {
+            val picks = com.music.bitchord.data.PlaylistSuggestions.pick(songs) { videoId ->
+                YtMusicRepository.radio(videoId).getOrNull()
+            }
+            if (picks.isEmpty()) return@launch
+            _detailStack.value = _detailStack.value.map {
+                if (it.browseId == browseId && it.suggestedSongs.isEmpty()) it.copy(suggestedSongs = picks) else it
+            }
         }
     }
 
@@ -4034,6 +4130,17 @@ internal fun lyricsLookupKey(
     sources: Set<LyricsSource>,
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
-    qualityTier: String = "STANDARD",
-    isDolbyAtmos: Boolean = false,
-): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync, qualityTier, isDolbyAtmos)
+): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync)
+
+/**
+ * The requests a playlist import is sent in: the first seeds the new playlist,
+ * the rest are added to it.
+ *
+ * Each video once. YouTube refuses an add that holds a video already in the
+ * playlist — the whole request, not the one row — and an import matches two
+ * Spotify tracks to the same video often enough. Sent as they came, every
+ * batch of 50 holding such a pair was dropped without a word, which is how a
+ * 270-track import came out at 100 (#1117).
+ */
+internal fun playlistImportBatches(videoIds: List<String>): List<List<String>> =
+    videoIds.distinct().chunked(50)
