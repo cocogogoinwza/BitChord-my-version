@@ -3,11 +3,16 @@ package com.music.bitchord.data.lyrics
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -70,6 +75,10 @@ object LyricsRepository {
     /** Lyrics, and which source they turned out to come from. */
     data class Result(val source: LyricsSource, val lines: List<LyricLine>)
 
+    /** Scope แยกสำหรับให้ซอร์สที่เหลือค้นหาต่อในพื้นหลังจนครบโดยไม่หน่วงหน้าจอ */
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSweepJob = AtomicReference<Job?>(null)
+
     /**
      * [sources] is the user's pick from Settings; anything not in it is not
      * contacted at all. An empty set means no lyrics, which is the same answer
@@ -95,6 +104,8 @@ object LyricsRepository {
         order: List<LyricsSource> = LyricsSource.entries,
         prioritizeSyllableSync: Boolean = false,
         isrc: String? = null,
+        isDolbyAtmos: Boolean = false,
+        qualityTier: String = "STANDARD",
         /** Called from the provider job itself, including for lazily-started providers. */
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
         /**
@@ -104,16 +115,18 @@ object LyricsRepository {
         onSourceResult: ((LyricsSource, Result?) -> Unit)? = null,
         /** Lets callers turn a cancelled race loser back into "not fetched". */
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
+        cancelPreviousSweep: Boolean = true,
     ): Result? {
+        if (cancelPreviousSweep) activeSweepJob.getAndSet(null)?.cancel()
         // A hand-picked provider (one source) is the drawer's business, not
         // an answer another device should be handed for this track.
         if (sources.size <= 1) {
-            return lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, onSourceStarted, onSourceResult, onSourceCancelled)
+            return lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, isDolbyAtmos, qualityTier, onSourceStarted, onSourceResult, onSourceCancelled, cancelPreviousSweep)
         }
         val answer = kotlinx.coroutines.CompletableDeferred<Result?>()
         recent[videoId] = answer
         return try {
-            lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, onSourceStarted, onSourceResult, onSourceCancelled)
+            lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, isDolbyAtmos, qualityTier, onSourceStarted, onSourceResult, onSourceCancelled, cancelPreviousSweep)
                 .also { answer.complete(it) }
         } catch (error: Throwable) {
             // Cancelled or failed: nothing to share, and a waiting device
@@ -153,9 +166,12 @@ object LyricsRepository {
         order: List<LyricsSource>,
         prioritizeSyllableSync: Boolean,
         isrc: String?,
+        isDolbyAtmos: Boolean,
+        qualityTier: String,
         onSourceStarted: ((LyricsSource) -> Unit)?,
         onSourceResult: ((LyricsSource, Result?) -> Unit)?,
         onSourceCancelled: ((LyricsSource) -> Unit)?,
+        cancelPreviousSweep: Boolean,
     ): Result? = coroutineScope {
         val sequence = (order + LyricsSource.offered)
             .distinct()
@@ -166,35 +182,38 @@ object LyricsRepository {
         // rather than by whichever source thought to do it for itself.
         val searchTitle = title.forLyricsSearch()
         val searchArtist = artist.artistForLyricsSearch()
+        val searchAlbum = album?.cleanAlbumForSearch()
 
-        // Settled before anyone is asked for words, so every source that can
-        // name the recording does. What the caller knows beats what we worked
-        // out last time, and both beat asking again.
-        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
+        val cacheKey = "$videoId:$qualityTier:$isDolbyAtmos"
+        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[cacheKey]
         val hit = if (known == null) {
-            identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
+            identify(cacheKey, searchTitle, searchArtist, durationMs, searchAlbum, sequence, isDolbyAtmos)
         } else {
             null
         }
         val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
-        val documents = SharedDocuments(this)
+        val sweepJob = SupervisorJob()
+        val sweepScope = CoroutineScope(sweepJob + Dispatchers.IO)
+        if (cancelPreviousSweep) activeSweepJob.set(sweepJob)
 
-        // Genius is a plain text web scraper. To preserve bandwidth and avoid rate-limiting,
-        // it starts lazily and is only contacted if all higher-priority synced sources miss.
+        val documents = SharedDocuments(sweepScope)
+
         val racing: List<Pair<LyricsSource, Deferred<Result?>>> = sequence.map { source ->
-            val startMode = if (source == LyricsSource.GENIUS) kotlinx.coroutines.CoroutineStart.LAZY else kotlinx.coroutines.CoroutineStart.DEFAULT
-            source to async(Dispatchers.IO, start = startMode) {
+            val startMode = if (source == LyricsSource.GENIUS) CoroutineStart.LAZY else CoroutineStart.DEFAULT
+            source to sweepScope.async(start = startMode) {
                 onSourceStarted?.invoke(source)
                 try {
                     val found = fetch(
                         source,
                         videoId,
+                        cacheKey,
                         searchTitle,
                         searchArtist,
                         durationMs,
-                        album,
+                        searchAlbum,
                         recording,
                         hit,
+                        isDolbyAtmos,
                         documents::get,
                     )?.let { result(source, it) }
                     onSourceResult?.invoke(source, found)
@@ -209,14 +228,15 @@ object LyricsRepository {
             }
         }
 
-        try {
-            pick(racing.map { (source, job) -> source to suspend { job.await() } }, prioritizeSyllableSync)
-        } finally {
-            // Whoever lost the race is no longer worth waiting on, and
-            // coroutineScope will not return while they are still running.
-            racing.forEach { it.second.cancel() }
-            documents.cancel()
+        backgroundScope.launch(sweepJob) {
+            racing
+                .filter { it.first != LyricsSource.GENIUS }
+                .forEach { (_, job) ->
+                    runCatching { job.await() }
+                }
         }
+
+        pick(racing.map { (source, job) -> source to suspend { job.await() } }, prioritizeSyllableSync)
     }
 
     /**
@@ -272,6 +292,7 @@ object LyricsRepository {
         lowercase()
             .replace(INDEX_NOISE_TAG, "")
             .replace(Regex("""\s+"""), " ")
+            .trim()
 
     private suspend fun resolveIsrcFromIndex(
         title: String,
@@ -346,31 +367,29 @@ object LyricsRepository {
         return tryLoadGitHubTtml(indexedIsrc, isDolbyAtmos, get)
     }
 
-        private suspend fun fetch(
+    private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
+        cacheKey: String,
         title: String,
         artist: String,
         durationMs: Long,
         album: String?,
         isrc: String?,
-        /** What [identify] already found, where it ran; saves a second search. */
         hit: BiniLyrics.Hit?,
-        /** Fetches a document once per lookup, however many sources want it. */
+        isDolbyAtmos: Boolean,
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
-        val isDolbyAtmos = album?.contains("dolby atmos", ignoreCase = true) == true ||
-            title.contains("dolby atmos", ignoreCase = true)
         val found = when (source) {
             LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(title, artist, isrc, isDolbyAtmos, get)
-            LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
-            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
-            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
+            LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get, isDolbyAtmos)
+            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
+            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(title, artist, durationMs, album, isrc)
             LyricsSource.BINI_LYRICS ->
-                (hit?.let { BiniLyrics.lyricsFor(it, get) }
-                    ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get))
-                    ?.also { remember(videoId, it.isrc) }
+                (hit?.let { BiniLyrics.lyricsFor(it, get, isDolbyAtmos) }
+                    ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get, isDolbyAtmos))
+                    ?.also { remember(cacheKey, it.isrc) }
                     ?.lines
             LyricsSource.UNISON -> Unison.lyrics(title, artist, videoId, isrc)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
@@ -403,7 +422,7 @@ object LyricsRepository {
      * lyrics panel sitting empty because one host is having a slow morning is a
      * worse failure than a fuzzy match.
      */
-    private const val IDENTIFY_TIMEOUT_MS = 2_500L
+    private const val IDENTIFY_TIMEOUT_MS = 3_000L
 
     /**
      * The one request made before the race: which recording is this?
@@ -414,19 +433,22 @@ object LyricsRepository {
      * lookup, and the hit is handed back so [BiniLyrics] need not search twice.
      */
     private suspend fun identify(
-        videoId: String,
+        cacheKey: String,
         title: String,
         artist: String,
         durationMs: Long,
         album: String?,
         sequence: List<LyricsSource>,
+        isDolbyAtmos: Boolean,
     ): BiniLyrics.Hit? {
-        if (LyricsSource.BINI_LYRICS !in sequence) return null
+        if (LyricsSource.BINI_LYRICS !in sequence && LyricsSource.MY_GITHUB !in sequence) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
-            runCatching { BiniLyrics.identify(title, artist, durationMs, album) }.getOrNull()
+            runCatching {
+                BiniLyrics.identify(title, artist, durationMs, album, isDolbyAtmos = isDolbyAtmos)
+            }.getOrNull()
         }
         if (hit == null) return null
-        remember(videoId, hit.isrc)
+        remember(cacheKey, hit.isrc)
         return hit
     }
 
@@ -447,9 +469,9 @@ object LyricsRepository {
         },
     )
 
-    private fun remember(videoId: String, isrc: String?) {
-        if (isrc.isNullOrBlank() || videoId.isEmpty()) return
-        isrcs.put(videoId, isrc)
+    private fun remember(cacheKey: String, isrc: String?) {
+        if (isrc.isNullOrBlank() || cacheKey.isEmpty()) return
+        isrcs.put(cacheKey, isrc)
     }
 
     /**

@@ -1016,6 +1016,7 @@ private fun BitChordApp(
     val lyricsSource by viewModel.lyricsSource.collectAsStateWithLifecycle()
     val lyricsChecked by viewModel.lyricsChecked.collectAsStateWithLifecycle()
     val lyricsProviderStates by viewModel.lyricsProviderStates.collectAsStateWithLifecycle()
+        val lyricsProviderPreviews by viewModel.lyricsProviderPreviews.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val searchSuggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val searchLoadingMore by viewModel.searchLoadingMore.collectAsStateWithLifecycle()
@@ -1281,26 +1282,56 @@ private fun BitChordApp(
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val lyricsSourceOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val prioritizeSyllableSync by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
+        val playingFormat by com.music.bitchord.data.NerdStats.current.collectAsStateWithLifecycle()
+        val racingLosslessIds by com.music.bitchord.data.NerdStats.racingLossless.collectAsStateWithLifecycle()
+        val qualityTier = when {
+            playingFormat?.isDolbyAtmos == true -> "ATMOS"
+            playingFormat?.isHiRes == true -> "HIRES"
+            playingFormat?.isLossless == true -> "LOSSLESS"
+            playingFormat?.isHiQuality == true -> "HIQUALITY"
+            else -> "STANDARD"
+        }
+        val isDolbyAtmos = qualityTier == "ATMOS"
     LaunchedEffect(
-        player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources,
-        lyricsSourceOrder, prioritizeSyllableSync,
-    ) {
-        player.song?.let {
+            player.song?.videoId,
+            player.song?.title,
+            player.song?.artist,
+            player.song?.albumName,
+            player.song?.localUri,
+            player.durationMs,
+            qualityTier,
+            playingFormat?.mediaId,
+            racingLosslessIds,
+            syncedLyricsEnabled,
+            lyricsSources,
+            lyricsSourceOrder,
+            prioritizeSyllableSync,
+        ) {
+            val song = player.song ?: return@LaunchedEffect
+            val isLocal = song.localUri != null
+
+            // 1. ถ้าระบบกำลังแข่งอัปเกรดคุณภาพอยู่ (หน้าต่างอัปเกรดยังไม่หายไป) ให้หยุดรอทันที
+            if (!isLocal && song.videoId in racingLosslessIds) return@LaunchedEffect
+
+            // 2. รอจนกว่าสตรีมของเพลงปัจจุบันจะถูกจับได้จริง (mediaId ตรงกัน) เพื่อป้องกันการใช้ค่าเก่าจากเพลงก่อนหน้า
+            val isStreamResolved = isLocal || playingFormat?.mediaId == song.videoId
+            if (!isStreamResolved) return@LaunchedEffect
+
+            val resolvedDurationMs = player.durationMs.takeIf { it > 0L }
+                ?: (com.music.bitchord.data.sources.TrackMatcher.secondsOf(song.durationText)?.times(1000L) ?: 0L)
+
             viewModel.loadLyrics(
-                it.videoId,
-                it.title,
-                it.artist,
-                // The player's own length, and the catalogue's where it has
-                // none yet. Paused, ExoPlayer never finishes preparing the
-                // track it was skipped to, so it reports no duration at all —
-                // and a lookup that waits for one waits for ever, which left
-                // the lyrics of a paused track loading until it was played.
-                player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
-                it.albumName,
-                it.localUri,
+                videoId = song.videoId,
+                title = song.title,
+                artist = song.artist,
+                durationMs = resolvedDurationMs,
+                album = song.albumName,
+                localUri = song.localUri,
+                isDolbyAtmos = isDolbyAtmos,
+                qualityTier = qualityTier,
+                isStreamResolved = isStreamResolved,
             )
         }
-    }
 
     val homeListState = rememberLazyListState()
     val exploreListState = rememberLazyListState()
@@ -2992,6 +3023,8 @@ private fun BitChordApp(
             lyricsSource = lyricsSource,
             lyricsProviderStates = lyricsProviderStates,
             onSelectLyricsProvider = viewModel::selectLyricsProvider,
+                    lyricsProviderPreviews = lyricsProviderPreviews,
+                    onRequestLyricsPreview = viewModel::requestLyricsPreview,
             lyricsUnavailable = lyricsChecked && lyrics.isNullOrEmpty(),
             lyricsOffsetOpen = showLyricsOffset,
             onDismissLyricsOffset = { showLyricsOffset = false },
