@@ -380,8 +380,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val lyricsProviderStates: StateFlow<Map<LyricsSource, LyricsProviderState>> =
         _lyricsProviderStates.asStateFlow()
 
-    private val _lyricsProviderPreviews = MutableStateFlow>(emptyMap())
-    val lyricsProviderPreviews: StateFlow> =
+    private val _lyricsProviderPreviews = MutableStateFlow<Map<LyricsSource, LyricsProviderPreview>>(emptyMap())
+    val lyricsProviderPreviews: StateFlow<Map<LyricsSource, LyricsProviderPreview>> =
         _lyricsProviderPreviews.asStateFlow()
 
     /** Completed hits are retained for the playing track so choosing one is instant. */
