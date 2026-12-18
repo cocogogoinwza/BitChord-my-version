@@ -1,5 +1,6 @@
 package com.music.bitchord.data.lyrics
 
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -248,7 +249,107 @@ object LyricsRepository {
         return lineSynced ?: plain
     }
 
-    private suspend fun fetch(
+
+    // --- Restored personal GitHub Dolby Atmos lyrics ---
+    private const val GITHUB_TTML_BASE =
+        "https://raw.githubusercontent.com/cocogogoinwza/my-atmos-lyrics/main"
+
+    /** Scope แยกสำหรับให้ซอร์สที่เหลือค้นหาต่อในพื้นหลังจนครบโดยไม่หน่วงหน้าจอ */
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSweepJob = AtomicReference<Job?>(null)
+
+    private val ATMOS_TAG = Regex("""\s*[(\[](?:(?:dolby\s*)?atmos|spatial\s*audio|apple\s*digital\s*master)[)\]]""", RegexOption.IGNORE_CASE)
+
+    private val INDEX_NOISE_TAG = Regex(
+        """[\(\[]\s*(?:from the vault|feat\..*?|ft\..*?|deluxe|explicit|dolby atmos|spatial audio)\s*[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    @Volatile
+    private var cachedGitHubIndex: Map<String, String>? = null
+
+    private fun String.cleanAlbumForSearch(): String? =
+        replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
+
+    private fun String.normalizeIndexKey(): String =
+        lowercase()
+            .replace(INDEX_NOISE_TAG, "")
+            .replace(Regex("""\s+"""), " ")
+
+    private suspend fun resolveIsrcFromIndex(
+        title: String,
+        artist: String,
+        get: suspend (String) -> String?,
+    ): String? {
+        val index = cachedGitHubIndex ?: run {
+            val raw = runCatching { get("$GITHUB_TTML_BASE/index.json") }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val parsed = runCatching {
+                val obj = JSONObject(raw)
+                buildMap {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k)
+                        if (v.isNotBlank()) put(k, v)
+                    }
+                }
+            }.getOrNull() ?: return null
+            cachedGitHubIndex = parsed
+            parsed
+        }
+ 
+        val tKey = title.normalizeIndexKey()
+        val aKey = artist.normalizeIndexKey()
+        return index["$tKey|$aKey"]
+    }
+
+    private suspend fun tryLoadGitHubTtml(
+        code: String,
+        isDolbyAtmos: Boolean,
+        get: suspend (String) -> String?,
+    ): List<LyricLine>? {
+        val candidates = if (isDolbyAtmos) {
+            listOf(
+                "$GITHUB_TTML_BASE/${code}_atmos.ttml",
+                "$GITHUB_TTML_BASE/$code.ttml",
+            )
+        } else {
+            listOf(
+                "$GITHUB_TTML_BASE/$code.ttml",
+                "$GITHUB_TTML_BASE/${code}_atmos.ttml",
+            )
+        }
+
+        for (url in candidates) {
+            val rawTtml = runCatching { get(url) }.getOrNull() ?: continue
+            if (rawTtml.isBlank()) continue
+            val parsed = TtmlLyrics.parse(rawTtml, applySpatialOffset = isDolbyAtmos)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return null
+    }
+
+    private suspend fun fetchFromPersonalGitHub(
+        title: String,
+        artist: String,
+        isrc: String?,
+        isDolbyAtmos: Boolean,
+        get: suspend (String) -> String?,
+    ): List<LyricLine>? {
+        val directIsrc = isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (directIsrc != null) {
+            tryLoadGitHubTtml(directIsrc, isDolbyAtmos, get)?.let { return it }
+        }
+
+        val indexedIsrc = resolveIsrcFromIndex(title, artist, get)?.trim()?.uppercase()
+            ?.takeIf { it.isNotEmpty() && it != directIsrc }
+            ?: return null
+
+        return tryLoadGitHubTtml(indexedIsrc, isDolbyAtmos, get)
+    }
+
+        private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
         title: String,
@@ -261,7 +362,10 @@ object LyricsRepository {
         /** Fetches a document once per lookup, however many sources want it. */
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
+        val isDolbyAtmos = album?.contains("dolby atmos", ignoreCase = true) == true ||
+            title.contains("dolby atmos", ignoreCase = true)
         val found = when (source) {
+            LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(title, artist, isrc, isDolbyAtmos, get)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
@@ -271,7 +375,7 @@ object LyricsRepository {
                     ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get))
                     ?.also { remember(videoId, it.isrc) }
                     ?.lines
-            LyricsSource.UNISON -> Unison.lyrics(title, artist, durationMs, album)
+            LyricsSource.UNISON -> Unison.lyrics(title, artist, videoId, isrc)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
             LyricsSource.YOUTUBE_TRANSCRIPT -> YouTubeTranscriptLyrics.lyrics(videoId)
             LyricsSource.YOUTUBE_MUSIC -> YouTubeMusicLyrics.lyrics(videoId)
