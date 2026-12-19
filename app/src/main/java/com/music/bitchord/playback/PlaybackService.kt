@@ -2225,8 +2225,11 @@ class PlaybackService : MediaLibraryService() {
         .setDrmSessionManagerProvider { mediaItem ->
             val uriStr = mediaItem.localConfiguration?.uri?.toString().orEmpty()
             val drmConfig = mediaItem.localConfiguration?.drmConfiguration
+                val mimeType = mediaItem.localConfiguration?.mimeType.orEmpty()
+                android.util.Log.d("AppleDRM", "provider called uri=$uriStr mime=$mimeType id=${mediaItem.mediaId} drm=${drmConfig?.scheme}")
             val isApple = uriStr.contains("itunes.apple.com") ||
                 uriStr.contains("mzaf_") ||
+                    mimeType == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
                     uriStr.contains("manifest_reopen=hls") ||
                     StreamContainer.manifestServing(mediaItem.mediaId) == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
                 drmConfig?.scheme == AppleMusicDrmCallback.WIDEVINE_UUID
