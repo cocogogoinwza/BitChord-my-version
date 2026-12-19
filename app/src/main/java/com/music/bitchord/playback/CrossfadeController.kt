@@ -783,7 +783,10 @@ class CrossfadeController(
             val uri = item?.localConfiguration?.uri
             val isManifestError =
                 error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-                error.cause?.javaClass?.simpleName == "ManifestSourceRequired"
+                error.cause?.javaClass?.simpleName?.contains("ManifestSourceRequired") == true ||
+                error.cause?.message?.contains("manifest source", ignoreCase = true) == true
+            val mimeCheck = item?.let { StreamContainer.manifestServing(it.mediaId) }
+            android.util.Log.d("BitChordCrossfade", "standby check: isManifest=$isManifestError mediaId=${item?.mediaId} existingMime=${item?.localConfiguration?.mimeType} detectedMime=$mimeCheck uri=$uri")
             if (isManifestError && into != null && item != null && uri != null && item.localConfiguration?.mimeType == null) {
                 val mime = StreamContainer.manifestServing(item.mediaId)
                 if (mime != null) {
