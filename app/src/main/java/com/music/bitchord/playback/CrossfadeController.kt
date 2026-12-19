@@ -778,7 +778,7 @@ class CrossfadeController(
 
         override fun onPlayerError(error: PlaybackException) {
             android.util.Log.e("BitChordCrossfade", "standby error: ${error.errorCodeName} cause=${error.cause}", error)
-            val into = incoming
+            val into = listeningTo ?: incoming ?: standby()
             val item = into?.currentMediaItem
             val uri = item?.localConfiguration?.uri
             val isManifestError =
