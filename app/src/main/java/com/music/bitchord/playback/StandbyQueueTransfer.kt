@@ -50,12 +50,29 @@ internal object StandbyQueueTransfer {
      */
     fun prepare(out: ExoPlayer, into: ExoPlayer, nextIndex: Int, cueMs: Long): Boolean {
         if (nextIndex !in 0 until out.mediaItemCount) return false
+        val rawNext = out.getMediaItemAt(nextIndex)
+        val nextMime = StreamContainer.manifestServing(rawNext.mediaId)
+        val declaredNext = if (nextMime != null && rawNext.localConfiguration?.mimeType == null) {
+            val uri = rawNext.localConfiguration?.uri?.toString()
+            val reopened = if (uri != null) StreamContainer.markedForManifestReopen(uri, nextMime) else null
+            rawNext.buildUpon()
+                .apply { if (reopened != null && reopened != uri) setUri(reopened) }
+                .setMimeType(nextMime)
+                .build()
+        } else {
+            null
+        }
         if (canReuse(out, into)) {
+            if (declaredNext != null && into.getMediaItemAt(nextIndex).localConfiguration?.mimeType == null) {
+                into.replaceMediaItem(nextIndex, declaredNext)
+            }
             into.seekTo(nextIndex, cueMs)
             return true
         }
         val items = ArrayList<MediaItem>(out.mediaItemCount)
-        for (i in 0 until out.mediaItemCount) items.add(out.getMediaItemAt(i))
+        for (i in 0 until out.mediaItemCount) {
+            items.add(if (i == nextIndex && declaredNext != null) declaredNext else out.getMediaItemAt(i))
+        }
         into.setMediaItems(items, nextIndex, cueMs)
         return false
     }
