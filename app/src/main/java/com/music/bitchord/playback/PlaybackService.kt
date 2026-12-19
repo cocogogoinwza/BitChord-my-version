@@ -2227,6 +2227,8 @@ class PlaybackService : MediaLibraryService() {
             val drmConfig = mediaItem.localConfiguration?.drmConfiguration
             val isApple = uriStr.contains("itunes.apple.com") ||
                 uriStr.contains("mzaf_") ||
+                    uriStr.contains("manifest_reopen=hls") ||
+                    StreamContainer.manifestServing(mediaItem.mediaId) == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
                 drmConfig?.scheme == AppleMusicDrmCallback.WIDEVINE_UUID
             if (!isApple) {
                 DrmSessionManager.DRM_UNSUPPORTED
