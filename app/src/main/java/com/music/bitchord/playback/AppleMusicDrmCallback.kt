@@ -17,7 +17,7 @@ class AppleMusicDrmCallback(
     private val userToken: String,
     private val adamId: String,
     private val keyUri: String,
-    private val licenseUrl: String = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+    private val licenseUrl: String = "https://coco-am-proxy.onrender.com/my-secret-1234/license",
     private val certUrl: String = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/widevineCert",
 ) : MediaDrmCallback {
 
@@ -88,11 +88,17 @@ class AppleMusicDrmCallback(
             put("user-initiated", true)
         }.toString()
 
-        val conn = (URL(licenseUrl).openConnection() as HttpURLConnection).apply {
+        val targetUrl = request.licenseServerUrl.takeIf { it.isNotBlank() } ?: licenseUrl
+        Log.d(TAG, "POST $targetUrl (adamId=$adamId)")
+        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            setRequestProperty("Authorization", "Bearer ${devToken.trim()}")
-            setRequestProperty("Media-User-Token", userToken.trim())
+            if (devToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer ${devToken.trim()}")
+            }
+            if (userToken.isNotBlank()) {
+                setRequestProperty("Media-User-Token", userToken.trim())
+            }
             setRequestProperty("Origin", "https://music.apple.com")
             setRequestProperty("Referer", "https://music.apple.com/")
             setRequestProperty("Content-Type", "application/json")
