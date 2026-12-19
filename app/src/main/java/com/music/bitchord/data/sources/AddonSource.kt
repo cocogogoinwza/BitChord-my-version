@@ -429,7 +429,12 @@ class AddonSource(
         // at `/dash/{id}` — is the exact shape that reaches a progressive
         // extractor and fails as an unreadable container. The addon told us
         // what it is; the player only needed to be passed it on.
-        answer.transport?.let { StreamContainer.declare(url, it) }
+        val resolvedTransport = answer.transport ?: when {
+            url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) -> "hls"
+            url.substringBefore('?').endsWith(".mpd", ignoreCase = true) -> "dash"
+            else -> null
+        }
+        resolvedTransport?.let { StreamContainer.declare(url, it) }
 
         // The URL is usually a CDN, not the addon's own host. Remember it so
         // the playback and download fetches follow the same proxy decision as
