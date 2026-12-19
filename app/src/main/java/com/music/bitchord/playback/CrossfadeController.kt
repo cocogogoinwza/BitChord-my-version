@@ -2784,7 +2784,20 @@ class CrossfadeController(
         out.volume = 1f
         filters.open()
         onBlendHeadroom(1f)
-        into.setMediaItems(items, nextIndex, (session.inStartTrack * 1000).roundToLong())
+        val nextItem = items.getOrNull(nextIndex)
+                val nextMime = nextItem?.let { StreamContainer.manifestServing(it.mediaId) }
+                val patchedItems = if (nextItem != null && nextMime != null && nextItem.localConfiguration?.mimeType == null) {
+                    val uri = nextItem.localConfiguration?.uri?.toString()
+                    val reopened = if (uri != null) StreamContainer.markedForManifestReopen(uri, nextMime) else null
+                    val declared = nextItem.buildUpon()
+                        .apply { if (reopened != null && reopened != uri) setUri(reopened) }
+                        .setMimeType(nextMime)
+                        .build()
+                    items.toMutableList().apply { set(nextIndex, declared) }
+                } else {
+                    items
+                }
+                into.setMediaItems(patchedItems, nextIndex, (session.inStartTrack * 1000).roundToLong())
         items.getOrNull(nextIndex)?.let { item ->
             val after = into.nextMediaItemIndex
             val afterId = if (after == C.INDEX_UNSET) null else items.getOrNull(after)?.mediaId
