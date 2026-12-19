@@ -59,7 +59,7 @@ object DirectSourceGate {
     private const val TAG = "BitChord"
 
     /** How far ahead of a transition the next track may be resolved and read ahead. */
-    const val WINDOW_MS = 25_000L
+    const val WINDOW_MS = 300_000L
 
     /**
      * How long playback waits for the addons before falling back to YouTube.
