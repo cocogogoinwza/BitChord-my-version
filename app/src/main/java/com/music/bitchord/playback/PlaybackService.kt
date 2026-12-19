@@ -5626,12 +5626,20 @@ class PlaybackService : MediaLibraryService() {
         // stream refilling its own budget, and this is the first attempt this
         // stream has had that could possibly work.
         recoveries.remove(mediaId)
-        val declared = item.buildUpon()
+        val builder = item.buildUpon()
             // MIME selects DashMediaSource/HlsMediaSource; the marker makes
             // Media3 actually rebuild rather than update ProgressiveMediaSource.
             .setUri(reopenedUri)
             .setMimeType(mime)
-            .build()
+        if (mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8) {
+            builder.setDrmConfiguration(
+                MediaItem.DrmConfiguration.Builder(AppleMusicDrmCallback.WIDEVINE_UUID)
+                    .setLicenseUri("https://coco-am-proxy.onrender.com/my-secret-1234/license")
+                    .setMultiSession(false)
+                    .build()
+            )
+        }
+        val declared = builder.build()
         scope.launch(TrackLog.about(mediaId)) {
             withContext(Dispatchers.IO) { AudioCache.discard(playbackUri) }
             withContext(Dispatchers.Main) {
