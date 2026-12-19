@@ -2247,10 +2247,26 @@ class PlaybackService : MediaLibraryService() {
                     adamId = adamId,
                     keyUri = keyUri,
                 )
+                val drmProvider = androidx.media3.exoplayer.drm.ExoMediaDrm.Provider { uuid ->
+                    val drm = FrameworkMediaDrm.newInstance(uuid)
+                    try {
+                        drm.setPropertyString("privacyMode", "enable")
+                        val cert = callback.fetchServiceCert()
+                        if (cert != null && cert.isNotEmpty()) {
+                            drm.setPropertyByteArray("serviceCertificate", cert)
+                            android.util.Log.d("AppleDRM", "Widevine serviceCertificate set (${cert.size} bytes)")
+                        } else {
+                            android.util.Log.w("AppleDRM", "Widevine serviceCertificate empty or null")
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.e("AppleDRM", "Failed to set Widevine serviceCertificate", e)
+                    }
+                    drm
+                }
                 DefaultDrmSessionManager.Builder()
                     .setUuidAndExoMediaDrmProvider(
                         AppleMusicDrmCallback.WIDEVINE_UUID,
-                        FrameworkMediaDrm.DEFAULT_PROVIDER,
+                        drmProvider,
                     )
                     .setMultiSession(false)
                     .build(callback)
