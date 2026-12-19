@@ -64,20 +64,20 @@ class AppleMusicDrmCallback(
     override fun executeProvisionRequest(
         uuid: UUID,
         request: ExoMediaDrm.ProvisionRequest,
-    ): ByteArray {
+    ): MediaDrmCallback.Response {
         val url = "${request.defaultUrl}&signedRequest=${String(request.data, Charsets.UTF_8)}"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
-        return conn.inputStream.use { it.readBytes() }
+        return MediaDrmCallback.Response(conn.inputStream.use { it.readBytes() })
     }
 
     override fun executeKeyRequest(
         uuid: UUID,
         request: ExoMediaDrm.KeyRequest,
-    ): ByteArray {
+    ): MediaDrmCallback.Response {
         val challengeB64 = Base64.encodeToString(request.data, Base64.NO_WRAP)
         val payload = JSONObject().apply {
             put("adamId", adamId)
@@ -106,7 +106,7 @@ class AppleMusicDrmCallback(
 
         val json = JSONObject(body)
         if (json.has("license")) {
-            return Base64.decode(json.getString("license"), Base64.DEFAULT)
+            return MediaDrmCallback.Response(Base64.decode(json.getString("license"), Base64.DEFAULT))
         }
         throw IllegalStateException("No 'license' in response: $body")
     }
