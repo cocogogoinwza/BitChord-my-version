@@ -56,6 +56,9 @@ import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+import androidx.media3.exoplayer.drm.DrmSessionManager
+import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
@@ -2219,6 +2222,35 @@ class PlaybackService : MediaLibraryService() {
             DsdExtractorsFactory(),
         )
             .setLoadErrorHandlingPolicy(PermanentAwareLoadErrorPolicy())
+        .setDrmSessionManagerProvider { mediaItem ->
+            val uriStr = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+            val drmConfig = mediaItem.localConfiguration?.drmConfiguration
+            val isApple = uriStr.contains("itunes.apple.com") ||
+                uriStr.contains("mzaf_") ||
+                drmConfig?.scheme == AppleMusicDrmCallback.WIDEVINE_UUID
+            if (!isApple) {
+                DrmSessionManager.DRM_UNSUPPORTED
+            } else {
+                val headers = drmConfig?.licenseRequestHeaders.orEmpty()
+                val devToken = headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+                val userToken = headers["Media-User-Token"]?.trim().orEmpty()
+                val adamId = headers["X-Apple-Adam-Id"]?.trim().orEmpty()
+                val keyUri = headers["X-Apple-Key-Uri"]?.trim().orEmpty()
+                val callback = AppleMusicDrmCallback(
+                    devToken = devToken,
+                    userToken = userToken,
+                    adamId = adamId,
+                    keyUri = keyUri,
+                )
+                DefaultDrmSessionManager.Builder()
+                    .setUuidAndExoMediaDrmProvider(
+                        AppleMusicDrmCallback.WIDEVINE_UUID,
+                        FrameworkMediaDrm.DEFAULT_PROVIDER,
+                    )
+                    .setMultiSession(false)
+                    .build(callback)
+            }
+        }
         // The watch, when it is the speaker, reads tracks through this same chain.
         WearBridge.attachStreams(AudioCache.playbackFactory(defaultDataSourceFactory))
 
