@@ -22,37 +22,37 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-   - name: Setup Secrets & Auto Keystore
-     env:
-       GH_TOKEN: ${{ github.token }}
-     run: |
-       echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-       echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-       echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties
-       echo "ADDON_AUTH_SERVER=${{ secrets.ADDON_AUTH_SERVER }}" >> local.properties
-
-       gh release download latest-build -p "bitchord-release.jks" --clobber || true
-
-       if [ ! -f bitchord-release.jks ]; then
-         keytool -genkeypair -v \
-           -keystore bitchord-release.jks \
-           -alias bitchord \
-           -keyalg RSA \
-           -keysize 2048 \
-           -validity 10000 \
-           -storepass bitchord1989 \
-           -keypass bitchord1989 \
-           -dname "CN=BitChord, OU=Dev, O=BitChord, L=BKK, S=BKK, C=TH"
-       fi
-
-       keytool -list -keystore bitchord-release.jks -storepass bitchord1989 -alias bitchord
-
-       {
-         echo "storeFile=bitchord-release.jks"
-         echo "storePassword=bitchord1989"
-         echo "keyAlias=bitchord"
-         echo "keyPassword=bitchord1989"
-       } > keystore.properties
+    - name: Setup Secrets & Auto Keystore
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
+        echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
+        echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties
+        echo "ADDON_AUTH_SERVER=${{ secrets.ADDON_AUTH_SERVER }}" >> local.properties
+ 
+        gh release download latest-build -p "bitchord-release.jks" --clobber || true
+ 
+        if [ ! -f bitchord-release.jks ]; then
+          keytool -genkeypair -v \
+            -keystore bitchord-release.jks \
+            -alias bitchord \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass bitchord1989 \
+            -keypass bitchord1989 \
+            -dname "CN=BitChord, OU=Dev, O=BitChord, L=BKK, S=BKK, C=TH"
+        fi
+ 
+        keytool -list -keystore bitchord-release.jks -storepass bitchord1989 -alias bitchord
+ 
+        {
+          echo "storeFile=bitchord-release.jks"
+          echo "storePassword=bitchord1989"
+          echo "keyAlias=bitchord"
+          echo "keyPassword=bitchord1989"
+        } > keystore.properties
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
