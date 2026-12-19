@@ -776,7 +776,33 @@ class CrossfadeController(
             }
         }
 
-        override fun onPlayerError(error: PlaybackException) { android.util.Log.e("BitChordCrossfade", "standby error: ${error.errorCodeName} cause=${error.cause}", error); bail() }
+        override fun onPlayerError(error: PlaybackException) {
+            android.util.Log.e("BitChordCrossfade", "standby error: ${error.errorCodeName} cause=${error.cause}", error)
+            val into = incoming
+            val item = into?.currentMediaItem
+            val uri = item?.localConfiguration?.uri
+            val isManifestError =
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                error.cause?.javaClass?.simpleName == "ManifestSourceRequired"
+            if (isManifestError && into != null && item != null && uri != null && item.localConfiguration?.mimeType == null) {
+                val mime = StreamContainer.manifestServing(item.mediaId)
+                if (mime != null) {
+                    val reopenedUri = StreamContainer.markedForManifestReopen(uri.toString(), mime)
+                    if (reopenedUri != uri.toString()) {
+                        val idx = into.currentMediaItemIndex
+                        val declared = item.buildUpon()
+                            .setUri(reopenedUri)
+                            .setMimeType(mime)
+                            .build()
+                        android.util.Log.d("BitChordCrossfade", "reopening standby ${item.mediaId} as $mime")
+                        into.replaceMediaItem(idx, declared)
+                        into.prepare()
+                        return
+                    }
+                }
+            }
+            bail()
+        }
 
         // The session reached the end of a track [holdAtEnd] is holding, before
         // the handoff took it off that track. Only ever a late handoff, or a
