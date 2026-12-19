@@ -51,7 +51,9 @@ internal object StandbyQueueTransfer {
     fun prepare(out: ExoPlayer, into: ExoPlayer, nextIndex: Int, cueMs: Long): Boolean {
         if (nextIndex !in 0 until out.mediaItemCount) return false
         val rawNext = out.getMediaItemAt(nextIndex)
+        val rawUri = rawNext.localConfiguration?.uri?.toString()
         val nextMime = StreamContainer.manifestServing(rawNext.mediaId)
+            ?: if (rawUri?.startsWith("bitchord://watch") == true) "application/dash+xml" else null
         val declaredNext = if (nextMime != null && rawNext.localConfiguration?.mimeType == null) {
             val uri = rawNext.localConfiguration?.uri?.toString()
             val reopened = if (uri != null) StreamContainer.markedForManifestReopen(uri, nextMime) else null

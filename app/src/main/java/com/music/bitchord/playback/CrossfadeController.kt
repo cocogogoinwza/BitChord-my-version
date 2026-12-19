@@ -789,6 +789,7 @@ class CrossfadeController(
             android.util.Log.d("BitChordCrossfade", "standby check: isManifest=$isManifestError mediaId=${item?.mediaId} existingMime=${item?.localConfiguration?.mimeType} detectedMime=$mimeCheck uri=$uri")
             if (isManifestError && into != null && item != null && uri != null && item.localConfiguration?.mimeType == null) {
                 val mime = StreamContainer.manifestServing(item.mediaId)
+                            ?: if (uri.toString().startsWith("bitchord://watch")) "application/dash+xml" else null
                 if (mime != null) {
                     val reopenedUri = StreamContainer.markedForManifestReopen(uri.toString(), mime)
                     if (reopenedUri != uri.toString()) {
