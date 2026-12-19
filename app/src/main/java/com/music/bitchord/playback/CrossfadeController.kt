@@ -4034,7 +4034,7 @@ class CrossfadeController(
          * transition that arrives before its incoming track is ready is one that
          * gets dropped.
          */
-        const val ARM_LEAD_MS = 12_000L
+        const val ARM_LEAD_MS = 45_000L
 
         /**
          * The earliest, in wall-clock ms before the next item starts, that
@@ -4078,7 +4078,7 @@ class CrossfadeController(
          * become ready. Past this the queue is left to move on plainly, which is
          * a missed crossfade rather than a broken one.
          */
-        const val ARM_TIMEOUT_MS = 12_000L
+        const val ARM_TIMEOUT_MS = 40_000L
 
         /**
          * Where the outgoing low-pass sits the instant a filter ride begins.
@@ -4437,9 +4437,9 @@ class CrossfadeController(
 
         /** The loop mix's setup: how far ahead its loop must start, and when its decks start building. */
         const val LOOP_SETUP_SECONDS = 15.0
-        const val LOOP_ARM_LEAD_MS = 12_000L
+        const val LOOP_ARM_LEAD_MS = 30_000L
         const val LOOP_MIN_LEAD_MS = 9_000L
-        const val LOOP_BUILD_TIMEOUT_MS = 8_000L
+        const val LOOP_BUILD_TIMEOUT_MS = 25_000L
 
         /** After the incoming player starts, how long its clock settles before it is measured against the deck. */
         const val LOOP_ALIGN_SETTLE_SECONDS = 1.2
