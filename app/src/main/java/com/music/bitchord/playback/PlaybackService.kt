@@ -6439,6 +6439,18 @@ class PlaybackService : MediaLibraryService() {
                         at.item.buildUpon()
                             .setUri(upgradedUri)
                             .setMimeType(manifestMime)
+                        .apply {
+                            if (manifestMime != null) {
+                                setDrmConfiguration(
+                                    androidx.media3.common.MediaItem.DrmConfiguration.Builder(
+                                        androidx.media3.common.C.WIDEVINE_UUID
+                                    )
+                                        .setLicenseUri("https://coco-am-proxy.onrender.com/my-secret-1234/license")
+                                        .setForceDefaultLicenseUri(true)
+                                        .build()
+                                )
+                            }
+                        }
                             .build(),
                     )
                     seekTo(at.position)
