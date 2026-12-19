@@ -91,7 +91,7 @@ object AudioCache {
      * streams, without spending the listener's data on a track they may well
      * skip past.
      */
-    private const val PRELOAD_BYTES = 1L * 1024 * 1024
+    private const val PRELOAD_BYTES = 8L * 1024 * 1024
 
     /**
      * Size of each range the whole-track fetch asks for.

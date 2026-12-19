@@ -4034,7 +4034,7 @@ class CrossfadeController(
          * transition that arrives before its incoming track is ready is one that
          * gets dropped.
          */
-        const val ARM_LEAD_MS = 4_000L
+        const val ARM_LEAD_MS = 12_000L
 
         /**
          * The earliest, in wall-clock ms before the next item starts, that
