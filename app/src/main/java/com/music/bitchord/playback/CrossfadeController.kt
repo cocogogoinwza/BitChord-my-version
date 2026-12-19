@@ -776,7 +776,7 @@ class CrossfadeController(
             }
         }
 
-        override fun onPlayerError(error: PlaybackException) = bail()
+        override fun onPlayerError(error: PlaybackException) { android.util.Log.e("BitChordCrossfade", "standby error: ${error.errorCodeName} cause=${error.cause}", error); bail() }
 
         // The session reached the end of a track [holdAtEnd] is holding, before
         // the handoff took it off that track. Only ever a late handoff, or a
