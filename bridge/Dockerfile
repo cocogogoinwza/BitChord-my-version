@@ -7,7 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip3 install --no-cache-dir --break-system-packages fastapi uvicorn
 
 RUN mkdir -p /opt/lyra/lyra /opt/lyra/fairplay/files \
-    && ln -sfn /opt/lyra/fairplay /opt/lyra/lyra/fairplay
+    && rm -rf /opt/lyra/lyra/fairplay \
+    && ln -s /opt/lyra/fairplay /opt/lyra/lyra/fairplay
 
 WORKDIR /app
 COPY bridge/server.py /app/server.py
