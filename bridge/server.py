@@ -12,12 +12,15 @@ LYRA_LOGIN_BIN = "/opt/lyra/lyra-login"
 FAIRPLAY_DIR = "/opt/lyra/fairplay"
 FAIRPLAY_FILES_DIR = "/opt/lyra/fairplay/files"
 FAIRPLAY_LIB64_DIR = "/opt/lyra/fairplay/rootfs/system/lib64"
+LYRA_CFG_ROOT = "/tmp/lyra-cfg"
+LYRA_CFG_FAIRPLAY = f"{LYRA_CFG_ROOT}/lyra/fairplay"
+LYRA_CFG_FILES = f"{LYRA_CFG_FAIRPLAY}/files"
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 
 LYRA_ENV = {
     **os.environ,
-    "HOME": "/opt/lyra",
-    "XDG_CONFIG_HOME": "/opt/lyra",
+    "HOME": LYRA_CFG_ROOT,
+    "XDG_CONFIG_HOME": LYRA_CFG_ROOT,
     "LD_LIBRARY_PATH": f"/opt/lyra:{FAIRPLAY_LIB64_DIR}",
 }
 
@@ -34,7 +37,16 @@ def check_admin(x_admin_key: str | None):
 
 
 def ensure_fairplay_dirs():
+    os.makedirs(LYRA_CFG_FILES, exist_ok=True)
     os.makedirs(FAIRPLAY_FILES_DIR, exist_ok=True)
+
+    links = [
+        (f"{FAIRPLAY_DIR}/rootfs", f"{LYRA_CFG_FAIRPLAY}/rootfs"),
+        ("/opt/lyra/hybris-linker", f"{LYRA_CFG_FAIRPLAY}/hybris-linker"),
+    ]
+    for target, link_path in links:
+        if os.path.exists(target) and not os.path.lexists(link_path):
+            os.symlink(target, link_path)
 
 
 class LoginReq(BaseModel):
@@ -52,7 +64,8 @@ def health():
         "status": "ok",
         "lyra_audio_exists": os.path.exists(LYRA_AUDIO_BIN),
         "lyra_login_exists": os.path.exists(LYRA_LOGIN_BIN),
-        "session_ready": os.path.exists("/root/.config/lyra/fairplay/files/session-ready")
+        "session_ready": os.path.exists(f"{LYRA_CFG_FILES}/session-ready")
+        or os.path.exists("/root/.config/lyra/fairplay/files/session-ready")
         or os.path.exists(f"{FAIRPLAY_FILES_DIR}/session-ready")
         or os.path.exists("/opt/lyra/lyra/fairplay/files/session-ready"),
     }
@@ -77,6 +90,8 @@ def debug_paths(x_admin_key: str | None = Header(default=None)):
         "fairplay_dir": list_dir(FAIRPLAY_DIR),
         "fairplay_files": list_dir(FAIRPLAY_FILES_DIR),
         "fairplay_lib64": list_dir(FAIRPLAY_LIB64_DIR),
+        "tmp_cfg_fairplay": list_dir(LYRA_CFG_FAIRPLAY),
+        "tmp_cfg_files": list_dir(LYRA_CFG_FILES),
     }
 
 
@@ -92,8 +107,9 @@ def reset_session(x_admin_key: str | None = Header(default=None)):
         login_logs = []
 
     targets = [
-        "/opt/lyra/lyra/fairplay/files",
+        LYRA_CFG_FILES,
         FAIRPLAY_FILES_DIR,
+        "/opt/lyra/lyra/fairplay/files",
         "/root/.config/lyra/fairplay/files",
     ]
     cleaned = []
