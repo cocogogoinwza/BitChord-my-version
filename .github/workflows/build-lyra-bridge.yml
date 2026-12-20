@@ -1,0 +1,26 @@
+name: Build Lyra HTTP Bridge
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push bridge image
+        run: |
+          IMAGE=ghcr.io/${{ github.repository_owner }}/lyra-bridge:latest
+          docker build -f bridge/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
