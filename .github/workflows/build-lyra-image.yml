@@ -33,6 +33,55 @@ jobs:
           cp target/release/lyra-audio dist/lyra/lyra-audio
           chmod +x dist/lyra/lyra-audio
 
+      - name: Build lyra-login helper
+        run: |
+          mkdir -p crates/lyra-fairplay/examples
+          cat << 'EOF' > crates/lyra-fairplay/examples/lyra-login.rs
+          use lyra_core::DrmAuthStep;
+          use lyra_fairplay::{Account, Paths};
+          use std::io::{self, BufRead, Write};
+
+          fn main() {
+              let email = std::env::var("APPLE_ID").expect("APPLE_ID not set");
+              let password = std::env::var("APPLE_PASSWORD").expect("APPLE_PASSWORD not set");
+
+              let paths = Paths::discover().expect("Paths::discover() failed");
+              println!("Using base_dir: {}", paths.base_dir.display());
+              let account = Account::new(paths);
+
+              let mut step = account.sign_in(&email, &password);
+              let stdin = io::stdin();
+              let mut lines = stdin.lock().lines();
+
+              loop {
+                  match step {
+                      DrmAuthStep::Done => {
+                          println!("LOGIN_DONE");
+                          io::stdout().flush().ok();
+                          lyra_fairplay::exit(0);
+                      }
+                      DrmAuthStep::NeedsCode | DrmAuthStep::CodeRetry { .. } => {
+                          println!("NEEDS_CODE");
+                          io::stdout().flush().ok();
+                          if let Some(Ok(code)) = lines.next() {
+                              step = account.submit_code(code.trim());
+                          } else {
+                              eprintln!("No 2FA code received");
+                              lyra_fairplay::exit(1);
+                          }
+                      }
+                      DrmAuthStep::Failed(msg) => {
+                          eprintln!("LOGIN_FAILED: {msg}");
+                          lyra_fairplay::exit(1);
+                      }
+                  }
+              }
+          }
+          EOF
+          cargo build --locked --release -p lyra-fairplay --example lyra-login
+          cp target/release/examples/lyra-login dist/lyra/lyra-login
+          chmod +x dist/lyra/lyra-login
+
       - name: Fetch FairPlay libs (verify all 22 SHA-256)
         run: |
           ./dist/lyra/fetch-fairplay-libs.sh \
