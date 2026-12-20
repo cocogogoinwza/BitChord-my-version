@@ -8,11 +8,16 @@ app = FastAPI()
 
 LYRA_AUDIO_BIN = "/opt/lyra/lyra-audio"
 LYRA_LOGIN_BIN = "/opt/lyra/lyra-login"
+FAIRPLAY_DIR = "/opt/lyra/fairplay"
+FAIRPLAY_FILES_DIR = "/opt/lyra/fairplay/files"
+FAIRPLAY_LIB64_DIR = "/opt/lyra/fairplay/rootfs/system/lib64"
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 
 LYRA_ENV = {
     **os.environ,
-    "LD_LIBRARY_PATH": "/opt/lyra:/opt/lyra/fairplay/rootfs/system/lib64",
+    "HOME": "/opt/lyra",
+    "XDG_CONFIG_HOME": "/opt/lyra",
+    "LD_LIBRARY_PATH": f"/opt/lyra:{FAIRPLAY_LIB64_DIR}",
 }
 
 login_lock = threading.Lock()
@@ -25,6 +30,10 @@ def check_admin(x_admin_key: str | None):
         raise HTTPException(status_code=500, detail="ADMIN_KEY is not set on Render")
     if x_admin_key != ADMIN_KEY:
         raise HTTPException(status_code=401, detail="Invalid X-Admin-Key")
+
+
+def ensure_fairplay_dirs():
+    os.makedirs(FAIRPLAY_FILES_DIR, exist_ok=True)
 
 
 class LoginReq(BaseModel):
@@ -43,7 +52,30 @@ def health():
         "lyra_audio_exists": os.path.exists(LYRA_AUDIO_BIN),
         "lyra_login_exists": os.path.exists(LYRA_LOGIN_BIN),
         "session_ready": os.path.exists("/root/.config/lyra/fairplay/files/session-ready")
-        or os.path.exists("/opt/lyra/fairplay/files/session-ready"),
+        or os.path.exists(f"{FAIRPLAY_FILES_DIR}/session-ready")
+        or os.path.exists("/opt/lyra/lyra/fairplay/files/session-ready"),
+    }
+
+
+@app.get("/debug-paths")
+def debug_paths(x_admin_key: str | None = Header(default=None)):
+    check_admin(x_admin_key)
+
+    def list_dir(path: str):
+        if not os.path.exists(path):
+            return {"exists": False, "entries": []}
+        try:
+            entries = sorted(os.listdir(path))
+            return {"exists": True, "count": len(entries), "entries": entries[:100]}
+        except Exception as e:
+            return {"exists": True, "error": str(e)}
+
+    return {
+        "opt_lyra": list_dir("/opt/lyra"),
+        "opt_lyra_lyra": list_dir("/opt/lyra/lyra"),
+        "fairplay_dir": list_dir(FAIRPLAY_DIR),
+        "fairplay_files": list_dir(FAIRPLAY_FILES_DIR),
+        "fairplay_lib64": list_dir(FAIRPLAY_LIB64_DIR),
     }
 
 
@@ -54,6 +86,8 @@ def start_login(req: LoginReq, x_admin_key: str | None = Header(default=None)):
 
     if not os.path.exists(LYRA_LOGIN_BIN):
         raise HTTPException(status_code=500, detail="lyra-login binary not found")
+
+    ensure_fairplay_dirs()
 
     with login_lock:
         if login_proc is not None and login_proc.poll() is None:
@@ -75,7 +109,6 @@ def start_login(req: LoginReq, x_admin_key: str | None = Header(default=None)):
             bufsize=1,
         )
 
-        # รออ่านผลลัพธ์เบื้องต้นจนเจอ NEEDS_CODE / LOGIN_DONE / LOGIN_FAILED
         lines = []
         for _ in range(50):
             line = login_proc.stdout.readline()
