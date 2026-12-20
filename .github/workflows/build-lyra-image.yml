@@ -27,6 +27,12 @@ jobs:
       - name: Build lyra-app (release)
         run: ./scripts/build-lyra.sh dist/lyra
 
+      - name: Build lyra-audio CLI
+        run: |
+          cargo build --locked --release -p lyra-audio
+          cp target/release/lyra-audio dist/lyra/lyra-audio
+          chmod +x dist/lyra/lyra-audio
+
       - name: Fetch FairPlay libs (verify all 22 SHA-256)
         run: |
           ./dist/lyra/fetch-fairplay-libs.sh \
@@ -52,7 +58,7 @@ jobs:
           WORKDIR /opt/lyra
           COPY dist/lyra/ /opt/lyra/
           ENV LD_LIBRARY_PATH=/opt/lyra:/opt/lyra/fairplay/rootfs/system/lib64
-          CMD ["/opt/lyra/lyra", "--help"]
+          CMD ["/opt/lyra/lyra-audio", "--help"]
           EOF
 
       - name: Log in to GitHub Container Registry
