@@ -172,9 +172,10 @@ object AppleMusicDecryptor {
         val result = try {
             decryptMutex.lock()
             try {
+                run inner@ {
                 val (devToken, userToken) = ensureTokens() ?: run {
                     Log.e("AMCENC", "missing tokens from proxy")
-                    return@try null
+                    return@inner null
                 }
 
                 // ถ้าเป็น Library ID ลองแปลงเป็น Catalog ID ก่อนสำหรับขอ license
@@ -190,18 +191,18 @@ object AppleMusicDecryptor {
                 val keyUri = Regex("""#EXT-X-KEY:[^\n]*URI="([^"]+)"""").find(m3u8Text)?.groupValues?.get(1)
                     ?: run {
                         Log.e("AMCENC", "no EXT-X-KEY in m3u8 for $adamId")
-                        return@try null
+                        return@inner null
                     }
 
                 val keyHex = deriveContentKey(licenseAdamId, keyUri, devToken, userToken) ?: run {
                     Log.e("AMCENC", "no key for $adamId (licenseId=$licenseAdamId)")
-                    return@try null
+                    return@inner null
                 }
 
                 val base = mediaUrl.substring(0, mediaUrl.lastIndexOf('/') + 1)
                 val mapUri = Regex("""#EXT-X-MAP:URI="([^"]+)"""").find(m3u8Text)?.groupValues?.get(1)
                     ?: m3u8Text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-                    ?: return@try null
+                    ?: return@inner null
                 val fileUri = (if (mapUri.startsWith("http")) mapUri else base + mapUri).substringBefore('?')
 
                 val call = http.newCall(
@@ -221,7 +222,7 @@ object AppleMusicDecryptor {
                         activeBgDecryptCall = null
                         activeBgDecryptSongId = null
                     }
-                } ?: return@try null
+                } ?: return@inner null
 
                 val dec = CencDecryptor(keyHex)
                 val tmp = File(context.cacheDir, "${out.name}.tmp")
@@ -230,6 +231,7 @@ object AppleMusicDecryptor {
                 MediaCacheManager.trim(context)
                 Log.i("AMCENC", "decrypted $adamId (lic=$licenseAdamId) in=${encrypted.size} out=${out.length()} (${System.currentTimeMillis() - t0}ms) ${if (foreground) "fg" else "bg"}")
                 out
+                }
             } finally {
                 decryptMutex.unlock()
             }
