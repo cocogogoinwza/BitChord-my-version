@@ -5647,22 +5647,31 @@ class PlaybackService : MediaLibraryService() {
             // Media3 actually rebuild rather than update ProgressiveMediaSource.
             .setUri(reopenedUri)
             .setMimeType(mime)
-        if (mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8) {
-            builder.setDrmConfiguration(
-                MediaItem.DrmConfiguration.Builder(AppleMusicDrmCallback.WIDEVINE_UUID)
-                    .setLicenseUri("https://coco-am-proxy.onrender.com/my-secret-1234/license")
-                    .setMultiSession(false)
-                    .build()
-            )
-        }
-        val declared = builder.build()
+        val isHls = mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8
         scope.launch(TrackLog.about(mediaId)) {
-            withContext(Dispatchers.IO) { AudioCache.discard(playbackUri) }
+            val declared = if (isHls) {
+                val clearFile = withContext(Dispatchers.IO) {
+                    com.music.bitchord.playback.widevine.AppleMusicDecryptor.decryptToFile(
+                        this@PlaybackService,
+                        mediaId,
+                        reopenedUri.toString(),
+                    )
+                }
+                if (clearFile != null) {
+                    item.buildUpon()
+                        .setUri(android.net.Uri.fromFile(clearFile))
+                        .setMimeType(androidx.media3.common.MimeTypes.AUDIO_MP4)
+                        .setDrmConfiguration(null)
+                        .build()
+                } else {
+                    builder.build()
+                }
+            } else {
+                withContext(Dispatchers.IO) { AudioCache.discard(playbackUri) }
+                builder.build()
+            }
             withContext(Dispatchers.Main) {
                 val live = this@PlaybackService.player ?: return@withContext
-                // The queue can move while the discard runs, and replacing the
-                // current item then would rewrite whatever the listener skipped
-                // to instead.
                 if (live.currentMediaItem?.mediaId != mediaId) return@withContext
                 live.replaceMediaItem(live.currentMediaItemIndex, declared)
                 live.seekTo(live.currentMediaItemIndex, position)
