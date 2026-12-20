@@ -1,0 +1,32 @@
+name: Test Build Lyra (x86-64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Lyra
+        uses: actions/checkout@v4
+        with:
+          repository: vekhyat/lyra
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev curl
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build lyra-app (release)
+        run: ./scripts/build-lyra.sh dist/lyra
+
+      - name: Fetch FairPlay libs (verify all 22 SHA-256)
+        run: |
+          ./dist/lyra/fetch-fairplay-libs.sh \
+            --dest dist/lyra/fairplay/rootfs/system/lib64 \
+            --lock dist/lyra/fairplay-libs.lock \
+            --stubs dist/lyra/android-stubs
+          ls -lh dist/lyra/fairplay/rootfs/system/lib64
