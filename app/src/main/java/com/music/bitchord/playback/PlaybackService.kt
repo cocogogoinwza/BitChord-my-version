@@ -5647,7 +5647,8 @@ class PlaybackService : MediaLibraryService() {
             // Media3 actually rebuild rather than update ProgressiveMediaSource.
             .setUri(reopenedUri)
             .setMimeType(mime)
-        val isHls = mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8
+        val isHttpUri = reopenedUri.scheme == "http" || reopenedUri.scheme == "https"
+        val isHls = mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8 && isHttpUri
         scope.launch(TrackLog.about(mediaId)) {
             val declared = if (isHls) {
                 val clearFile = withContext(Dispatchers.IO) {
