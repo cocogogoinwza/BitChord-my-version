@@ -47,7 +47,7 @@ jobs:
           cat << 'EOF' > Dockerfile.lyra
           FROM ubuntu:latest
           RUN apt-get update && apt-get install -y --no-install-recommends \
-              ca-certificates libssl3 libstdc++6 zlib1g libxml2 libcurl4 libpipewire-0.3-0t64 \
+              ca-certificates libssl3 libstdc++6 zlib1g libxml2-16 libcurl4 libpipewire-0.3-0t64 \
               && rm -rf /var/lib/apt/lists/*
           WORKDIR /opt/lyra
           COPY dist/lyra/ /opt/lyra/
