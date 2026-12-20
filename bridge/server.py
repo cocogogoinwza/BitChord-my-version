@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import threading
 from fastapi import FastAPI, Header, HTTPException
@@ -77,6 +78,38 @@ def debug_paths(x_admin_key: str | None = Header(default=None)):
         "fairplay_files": list_dir(FAIRPLAY_FILES_DIR),
         "fairplay_lib64": list_dir(FAIRPLAY_LIB64_DIR),
     }
+
+
+@app.post("/logout")
+def reset_session(x_admin_key: str | None = Header(default=None)):
+    global login_proc, login_logs
+    check_admin(x_admin_key)
+
+    with login_lock:
+        if login_proc is not None and login_proc.poll() is None:
+            login_proc.kill()
+        login_proc = None
+        login_logs = []
+
+    targets = [
+        "/opt/lyra/lyra/fairplay/files",
+        FAIRPLAY_FILES_DIR,
+        "/root/.config/lyra/fairplay/files",
+    ]
+    cleaned = []
+    for t in targets:
+        if os.path.exists(t) and not os.path.islink(t):
+            for name in os.listdir(t):
+                p = os.path.join(t, name)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            cleaned.append(t)
+    return {"status": "ok", "cleaned": cleaned}
 
 
 @app.post("/login")
