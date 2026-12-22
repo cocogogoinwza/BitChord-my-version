@@ -12,9 +12,9 @@ enum class LyricsSource(
         detail = "Personal Apple Music Atmos & Stereo TTML vault",
         wordSynced = true,
     ),
-    LRC_RED(
-        label = "lrc.red",
-        detail = "Apple timings by recording, syllable by syllable",
+    BETTER_LYRICS(
+        label = "BetterLyrics",
+        detail = "Apple Music timings, word by word",
         wordSynced = true,
     ),
     BINI_LYRICS(
@@ -22,9 +22,9 @@ enum class LyricsSource(
         detail = "The same Apple timings, matched on the recording itself",
         wordSynced = true,
     ),
-    BETTER_LYRICS(
-        label = "BetterLyrics",
-        detail = "Apple Music timings, word by word",
+    LRC_RED(
+        label = "lrc.red",
+        detail = "Apple timings by recording, syllable by syllable",
         wordSynced = true,
     ),
     BETTER_LYRICS_PORTATO(
