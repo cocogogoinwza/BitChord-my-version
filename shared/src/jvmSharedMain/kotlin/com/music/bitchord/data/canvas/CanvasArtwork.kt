@@ -50,7 +50,9 @@ data class CanvasArtwork(
      */
     fun matches(wantTitle: String, wantArtist: String, wantAlbum: String?): Boolean {
         val titleOk = title == null || wantTitle.isBlank() ||
-            title.normalizeForMatch() == wantTitle.normalizeForMatch()
+            title.normalizeForMatch() == wantTitle.normalizeForMatch() ||
+            title.stripVaultAndEditionTags().normalizeForMatch() ==
+                wantTitle.stripVaultAndEditionTags().normalizeForMatch()
 
         val titleArtists = splitArtists(wantArtist)
         val ourArtists = splitArtists(artist.orEmpty())
@@ -59,7 +61,9 @@ data class CanvasArtwork(
                 titleArtists.all { want -> ourArtists.any { it == want } })
 
         val albumOk = album.isNullOrBlank() || wantAlbum.isNullOrBlank() ||
-            album.normalizeForMatch() == wantAlbum.normalizeForMatch()
+            album.normalizeForMatch() == wantAlbum.normalizeForMatch() ||
+            album.stripVaultAndEditionTags().normalizeForMatch() ==
+                wantAlbum.stripVaultAndEditionTags().normalizeForMatch()
 
         return titleOk && artistOk && albumOk
     }
@@ -87,6 +91,14 @@ fun splitArtists(raw: String): List<String> =
     raw.split(ARTIST_SEPARATORS)
         .map { it.normalizeForMatch() }
         .filter { it.isNotBlank() }
+
+private val VAULT_OR_EDITION_TAG = Regex(
+    """\s*[(\[]\s*(?:from the vault|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|bonus(?:\s+track)?(?:\s+edition)?)\s*[)\]]""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun String.stripVaultAndEditionTags(): String =
+    replace(VAULT_OR_EDITION_TAG, "").trim()
 
 private val ARTIST_SEPARATORS = Regex(
     "(?:\\s*,\\s*|\\s*&\\s*|\\s+×\\s+|\\s+x\\s+|\\bfeat\\.?\\b|\\bft\\.?\\b|\\bfeaturing\\b|\\bwith\\b)",
