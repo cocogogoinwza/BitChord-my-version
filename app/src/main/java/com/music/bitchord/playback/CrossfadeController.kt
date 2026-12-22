@@ -2037,8 +2037,18 @@ class CrossfadeController(
         // An echo out rings past the end of the blend, carried by the outgoing
         // player's own silenced audio, so that player is kept until its tail
         // has been heard out.
-        val tailDone = !render.echo || elapsed / wallSpan >= render.echoAt + render.echoTailMs / wallSpan
-        val done = (progress >= 1f && tailDone) || settingSwitchedOff
+        val echoRatio = elapsed / wallSpan
+        val echoTarget = render.echoAt + render.echoTailMs / wallSpan
+        val tailDone = !render.echo ||
+            !echoRatio.isFinite() ||
+            !echoTarget.isFinite() ||
+            echoRatio >= echoTarget
+        val maxFadeWallMs = (wallSpan.toDouble() + if (render.echo) render.echoTailMs else 0.0).toLong() + 8_000L
+        val timedOut = fadeStartedAt > 0L && SystemClock.elapsedRealtime() - fadeStartedAt >= maxFadeWallMs
+        if (timedOut) {
+            Log.w(TAG, "crossfade timed out after ${SystemClock.elapsedRealtime() - fadeStartedAt}ms (limit=${maxFadeWallMs}ms); forcing completion")
+        }
+        val done = (progress >= 1f && tailDone) || settingSwitchedOff || timedOut
         if (done) {
             // A blend cut short before its midpoint still ends on the incoming
             // track — it is the one playing on, and what [finish] keeps.
@@ -3521,7 +3531,8 @@ class CrossfadeController(
         // Classic and advanced alike: two tempi that don't match are two kicks that flam, and the 300Hz bed
         // keeps the outgoing kick whole. So the low end still changes hands
         // once, on a beat — only one kick is ever playing.
-        val handover = ((progress - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
+        val safeSwapWidth = render.swapWidth.coerceAtLeast(0.0001)
+        val handover = ((progress - (render.filterSwapAt - safeSwapWidth)) / safeSwapWidth).coerceIn(0.0, 1.0)
         tracks.outgoing(cutoff.toFloat(), bassCutoff(handover))
         tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(entryCorner, bassCutoff(1.0 - handover)))
     }
@@ -3534,8 +3545,10 @@ class CrossfadeController(
      */
     private fun rideFallbackBassHandoff(progress: Float) {
         val p = progress.toDouble()
-        val handover = ((p - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
-        val exitAmount = ((p - render.filterSwapAt) / (1.0 - render.filterSwapAt)).coerceIn(0.0, 1.0)
+        val safeSwapWidth = render.swapWidth.coerceAtLeast(0.0001)
+        val safeExitSpan = (1.0 - render.filterSwapAt).coerceAtLeast(0.0001)
+        val handover = ((p - (render.filterSwapAt - safeSwapWidth)) / safeSwapWidth).coerceIn(0.0, 1.0)
+        val exitAmount = ((p - render.filterSwapAt) / safeExitSpan).coerceIn(0.0, 1.0)
         val handoffTone = glide(
             TransitionFilterProcessor.OPEN_HZ.toDouble(),
             FALLBACK_HANDOFF_FLOOR_HZ,

@@ -1261,7 +1261,10 @@ object AudioCache {
                 // for a gapless start is not searched for before its window.
                 DirectSourceGate.awaitOpen(videoId)
                 val addon = runCatching { DirectSourceGate.lookup(videoId, SourceResolver.targetIn(uri)) }
-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    .onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        TrackLog.d(TAG, "direct lookup failed for $videoId: ${it.message}", about = videoId)
+                    }
                     .getOrNull()
                 // Read-ahead may have settled it while this waited.
                 if (StreamChoice.of(videoId) != null) return@runBlocking
@@ -1545,7 +1548,10 @@ object AudioCache {
         directJob = scope.launch(TrackLog.about(id)) {
             if (StreamChoice.of(id) == null) {
                 val addon = runCatching { DirectSourceGate.lookup(id, upcoming.target) }
-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    .onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        TrackLog.d(TAG, "direct read-ahead lookup failed for $id: ${it.message}", about = id)
+                    }
                     .getOrNull()
                 val stream = addon ?: runCatching {
                     val url = StreamResolver.resolve(id)

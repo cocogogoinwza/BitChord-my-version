@@ -4922,6 +4922,10 @@ class PlaybackService : MediaLibraryService() {
         // already been reported once and won't be again. The claim from
         // source resolution stands in until the decoder itself confirms or
         // corrects it — see [formatListener]'s onAudioInputFormatChanged.
+        // Clear the previous track's decoder-format attribution so a stale
+        // Dolby Atmos / lossless MIME type cannot block upgrading the new track
+        // before its own onAudioInputFormatChanged fires.
+        audioFormatFor = null
         activeTrackIsDolbyAtmos = NerdStats.declaredFormat(mediaItem?.mediaId)?.isDolbyAtmos == true
         applySpatialAudioEnabled()
 
@@ -6983,7 +6987,10 @@ class PlaybackService : MediaLibraryService() {
      */
     private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
         val direct = runCatching { DirectSourceGate.lookup(videoId, target) }
-            .onFailure { if (it is CancellationException) throw it }
+            .onFailure {
+                if (it is CancellationException) throw it
+                TrackLog.d("BitChord", "direct lookup failed for '${target.title}': ${it.message}", about = videoId)
+            }
             .getOrNull()
         if (direct != null) return Resolved.Module(direct)
         val running = DirectSourceGate.stillLooking(videoId)

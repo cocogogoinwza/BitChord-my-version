@@ -1,0 +1,128 @@
+Subject: [PATCH] fix(playback): prevent skipped upgrades after Atmos and stuck
+ AutoMix filter blends
+
+---
+ .../com/music/bitchord/playback/AudioCache.kt | 10 ++++++--
+ .../bitchord/playback/CrossfadeController.kt  | 23 +++++++++++++++----
+ .../bitchord/playback/PlaybackService.kt      |  9 +++++++-
+ .../music/bitchord/playback/QualityUpgrade.kt |  2 +-
+ 4 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/app/src/main/java/com/music/bitchord/playback/AudioCache.kt b/app/src/main/java/com/music/bitchord/playback/AudioCache.kt
+index 91379a34..a6d728c6 100644
+--- a/app/src/main/java/com/music/bitchord/playback/AudioCache.kt
++++ b/app/src/main/java/com/music/bitchord/playback/AudioCache.kt
+@@ -1261,7 +1261,10 @@ object AudioCache {
+                 // for a gapless start is not searched for before its window.
+                 DirectSourceGate.awaitOpen(videoId)
+                 val addon = runCatching { DirectSourceGate.lookup(videoId, SourceResolver.targetIn(uri)) }
+-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
++                    .onFailure {
++                        if (it is kotlinx.coroutines.CancellationException) throw it
++                        TrackLog.d(TAG, "direct lookup failed for $videoId: ${it.message}", about = videoId)
++                    }
+                     .getOrNull()
+                 // Read-ahead may have settled it while this waited.
+                 if (StreamChoice.of(videoId) != null) return@runBlocking
+@@ -1545,7 +1548,10 @@ object AudioCache {
+         directJob = scope.launch(TrackLog.about(id)) {
+             if (StreamChoice.of(id) == null) {
+                 val addon = runCatching { DirectSourceGate.lookup(id, upcoming.target) }
+-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
++                    .onFailure {
++                        if (it is kotlinx.coroutines.CancellationException) throw it
++                        TrackLog.d(TAG, "direct read-ahead lookup failed for $id: ${it.message}", about = id)
++                    }
+                     .getOrNull()
+                 val stream = addon ?: runCatching {
+                     val url = StreamResolver.resolve(id)
+diff --git a/app/src/main/java/com/music/bitchord/playback/CrossfadeController.kt b/app/src/main/java/com/music/bitchord/playback/CrossfadeController.kt
+index f7b32ca0..6a7a8341 100644
+--- a/app/src/main/java/com/music/bitchord/playback/CrossfadeController.kt
++++ b/app/src/main/java/com/music/bitchord/playback/CrossfadeController.kt
+@@ -2037,8 +2037,18 @@ class CrossfadeController(
+         // An echo out rings past the end of the blend, carried by the outgoing
+         // player's own silenced audio, so that player is kept until its tail
+         // has been heard out.
+-        val tailDone = !render.echo || elapsed / wallSpan >= render.echoAt + render.echoTailMs / wallSpan
+-        val done = (progress >= 1f && tailDone) || settingSwitchedOff
++        val echoRatio = elapsed / wallSpan
++        val echoTarget = render.echoAt + render.echoTailMs / wallSpan
++        val tailDone = !render.echo ||
++            !echoRatio.isFinite() ||
++            !echoTarget.isFinite() ||
++            echoRatio >= echoTarget
++        val maxFadeWallMs = (wallSpan.toDouble() + if (render.echo) render.echoTailMs else 0.0).toLong() + 8_000L
++        val timedOut = fadeStartedAt > 0L && SystemClock.elapsedRealtime() - fadeStartedAt >= maxFadeWallMs
++        if (timedOut) {
++            Log.w(TAG, "crossfade timed out after ${SystemClock.elapsedRealtime() - fadeStartedAt}ms (limit=${maxFadeWallMs}ms); forcing completion")
++        }
++        val done = (progress >= 1f && tailDone) || settingSwitchedOff || timedOut
+         if (done) {
+             // A blend cut short before its midpoint still ends on the incoming
+             // track — it is the one playing on, and what [finish] keeps.
+@@ -3521,7 +3531,8 @@ class CrossfadeController(
+         // Classic and advanced alike: two tempi that don't match are two kicks that flam, and the 300Hz bed
+         // keeps the outgoing kick whole. So the low end still changes hands
+         // once, on a beat — only one kick is ever playing.
+-        val handover = ((progress - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
++        val safeSwapWidth = render.swapWidth.coerceAtLeast(0.0001)
++        val handover = ((progress - (render.filterSwapAt - safeSwapWidth)) / safeSwapWidth).coerceIn(0.0, 1.0)
+         tracks.outgoing(cutoff.toFloat(), bassCutoff(handover))
+         tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(entryCorner, bassCutoff(1.0 - handover)))
+     }
+@@ -3534,8 +3545,10 @@ class CrossfadeController(
+      */
+     private fun rideFallbackBassHandoff(progress: Float) {
+         val p = progress.toDouble()
+-        val handover = ((p - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
+-        val exitAmount = ((p - render.filterSwapAt) / (1.0 - render.filterSwapAt)).coerceIn(0.0, 1.0)
++        val safeSwapWidth = render.swapWidth.coerceAtLeast(0.0001)
++        val safeExitSpan = (1.0 - render.filterSwapAt).coerceAtLeast(0.0001)
++        val handover = ((p - (render.filterSwapAt - safeSwapWidth)) / safeSwapWidth).coerceIn(0.0, 1.0)
++        val exitAmount = ((p - render.filterSwapAt) / safeExitSpan).coerceIn(0.0, 1.0)
+         val handoffTone = glide(
+             TransitionFilterProcessor.OPEN_HZ.toDouble(),
+             FALLBACK_HANDOFF_FLOOR_HZ,
+diff --git a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+index e034ac83..8adfd8e2 100644
+--- a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
++++ b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+@@ -4922,6 +4922,10 @@ class PlaybackService : MediaLibraryService() {
+         // already been reported once and won't be again. The claim from
+         // source resolution stands in until the decoder itself confirms or
+         // corrects it — see [formatListener]'s onAudioInputFormatChanged.
++        // Clear the previous track's decoder-format attribution so a stale
++        // Dolby Atmos / lossless MIME type cannot block upgrading the new track
++        // before its own onAudioInputFormatChanged fires.
++        audioFormatFor = null
+         activeTrackIsDolbyAtmos = NerdStats.declaredFormat(mediaItem?.mediaId)?.isDolbyAtmos == true
+         applySpatialAudioEnabled()
+ 
+@@ -6983,7 +6987,10 @@ class PlaybackService : MediaLibraryService() {
+      */
+     private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
+         val direct = runCatching { DirectSourceGate.lookup(videoId, target) }
+-            .onFailure { if (it is CancellationException) throw it }
++            .onFailure {
++                if (it is CancellationException) throw it
++                TrackLog.d("BitChord", "direct lookup failed for '${target.title}': ${it.message}", about = videoId)
++            }
+             .getOrNull()
+         if (direct != null) return Resolved.Module(direct)
+         val running = DirectSourceGate.stillLooking(videoId)
+diff --git a/app/src/main/java/com/music/bitchord/playback/QualityUpgrade.kt b/app/src/main/java/com/music/bitchord/playback/QualityUpgrade.kt
+index 5311747d..e841994c 100644
+--- a/app/src/main/java/com/music/bitchord/playback/QualityUpgrade.kt
++++ b/app/src/main/java/com/music/bitchord/playback/QualityUpgrade.kt
+@@ -290,7 +290,7 @@ object QualityUpgrade {
+         // it had to start on YouTube is still looked for, as it is with the
+         // setting off. Asking by hand always works: that is the listener
+         // overruling the copy, not a background hunt.
+-        if (mediaId !in handAsked && DirectSourceGate.isActive() && !StreamChoice.isYouTube(mediaId)) {
++        if (mediaId !in handAsked && DirectSourceGate.isActive() && StreamChoice.isSubstitute(mediaId)) {
+             return false
+         }
+         // Same widening as [settledForLess]: a track playing off the cache is
+-- 
+2.56.1
