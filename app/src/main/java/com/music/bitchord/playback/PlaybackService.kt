@@ -139,7 +139,7 @@ import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.discord.DiscordRPC
-import com.music.bitchord.data.discord.discordAudioQualityLine
+import com.music.bitchord.data.discord.discordLargeText
 import com.music.bitchord.data.innertube.PlaybackTracker
 import com.music.bitchord.data.stats.ListeningRecorder
 import com.music.bitchord.data.innertube.PlayerClient
@@ -9148,7 +9148,7 @@ class PlaybackService : MediaLibraryService() {
                 NerdStats.current,
                 AppSettings.discordShowAudioQuality,
             ) { stats, enabled ->
-                discordAudioQualityLine(stats).takeIf { enabled }
+                discordLargeText(stats, player?.currentMediaItem?.toSong()?.albumName, enabled)
             }
                 .distinctUntilChanged()
                 .drop(1)
@@ -9211,8 +9211,11 @@ class PlaybackService : MediaLibraryService() {
         // The setting is what the track plays at for all but the handoff, so
         // it is both the honest tag and the right divisor for the countdown.
         val speed = AppSettings.playbackSpeed.value
-        val audioQuality = discordAudioQualityLine(NerdStats.current.value)
-            .takeIf { AppSettings.discordShowAudioQuality.value }
+        val audioQuality = discordLargeText(
+            NerdStats.current.value,
+            song.albumName,
+            AppSettings.discordShowAudioQuality.value,
+        )
 
         discordUpdateJob?.cancel()
         discordPresenceUp = true

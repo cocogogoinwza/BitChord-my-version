@@ -58,7 +58,7 @@ import com.music.bitchord.auth.clearDiscordWebSession
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.discord.DiscordRPC
 import com.music.bitchord.data.discord.SuperProperties
-import com.music.bitchord.data.discord.discordAudioQualityLine
+import com.music.bitchord.data.discord.discordLargeText
 import com.music.bitchord.data.model.CARD_ART_PX
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
@@ -377,7 +377,7 @@ fun DiscordScreen(
                 heading = activityName.ifEmpty { appName() },
                 verb = kindOf(activityType).localizedVerb(),
                 useDetails = useDetails,
-                audioQuality = discordAudioQualityLine(nerdStats).takeIf { showAudioQuality },
+                audioQuality = discordLargeText(nerdStats, song?.albumName, showAudioQuality),
                 button1Text = button1Text,
                 button1Visible = button1Visible,
                 button2Text = button2Text,

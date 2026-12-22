@@ -41,5 +41,45 @@ fun discordAudioQualityLine(stats: NerdStats.Snapshot?): String? {
     }.joinToString(" · ").take(DISCORD_TEXT_LIMIT).trimEnd()
 }
 
+/**
+ * Short quality/codec tag shown alongside the album name when full bitrate
+ * details are turned off.
+ */
+fun discordAudioQualityTag(stats: NerdStats.Snapshot?): String? {
+    stats ?: return null
+    return when {
+        stats.isDolbyAtmos -> "Dolby Atmos"
+        stats.isHiRes -> "Hi-Res Lossless"
+        stats.isLossless -> "Lossless"
+        else -> NerdStats.codecLabel(stats.mimeType)
+    }
+}
+
+/**
+ * The text shown in Discord's `largeText` field.
+ *
+ * - When [showFullAudioQuality] is `true`, shows the full measured audio
+ *   details (tier, codec, bitrate, bit depth, sample rate, channels) without
+ *   the album name.
+ * - When [showFullAudioQuality] is `false`, shows the album name paired with
+ *   the short quality/codec tag (e.g. `Album · Dolby Atmos`, `Album · Opus`).
+ */
+fun discordLargeText(
+    stats: NerdStats.Snapshot?,
+    albumName: String?,
+    showFullAudioQuality: Boolean,
+): String? {
+    if (showFullAudioQuality) {
+        return discordAudioQualityLine(stats)
+    }
+    return buildList {
+        albumName?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        discordAudioQualityTag(stats)?.let(::add)
+    }.takeIf { it.isNotEmpty() }
+        ?.joinToString(" · ")
+        ?.take(DISCORD_TEXT_LIMIT)
+        ?.trimEnd()
+}
+
 /** Discord caps each activity text field at 128 characters. */
 private const val DISCORD_TEXT_LIMIT = 128
