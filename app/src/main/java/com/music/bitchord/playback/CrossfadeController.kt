@@ -2043,7 +2043,7 @@ class CrossfadeController(
             !echoRatio.isFinite() ||
             !echoTarget.isFinite() ||
             echoRatio >= echoTarget
-        val maxFadeWallMs = (wallSpan.toDouble() + if (render.echo) render.echoTailMs else 0.0).toLong() + 8_000L
+        val maxFadeWallMs = (wallSpan.toDouble() + if (render.echo) render.echoTailMs.toDouble() else 0.0).toLong() + 8_000L
         val timedOut = fadeStartedAt > 0L && SystemClock.elapsedRealtime() - fadeStartedAt >= maxFadeWallMs
         if (timedOut) {
             Log.w(TAG, "crossfade timed out after ${SystemClock.elapsedRealtime() - fadeStartedAt}ms (limit=${maxFadeWallMs}ms); forcing completion")
