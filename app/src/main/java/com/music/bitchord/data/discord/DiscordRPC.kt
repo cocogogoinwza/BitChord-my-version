@@ -61,17 +61,11 @@ class DiscordRPC(
 
         val buttonsList = mutableListOf<Pair<String, String>>()
         if (button1Visible) {
-            val resolvedText = resolveVariables(
-                button1Text.ifEmpty { DEFAULT_BUTTON_1 },
-                song,
-            )
+            val resolvedText = buttonLabel(button1Text, DEFAULT_BUTTON_1, song)
             buttonsList.add(resolvedText to watchUrl(song))
         }
         if (button2Visible) {
-            val resolvedText = resolveVariables(
-                button2Text.ifEmpty { DEFAULT_BUTTON_2 },
-                song,
-            )
+            val resolvedText = buttonLabel(button2Text, DEFAULT_BUTTON_2, song)
             buttonsList.add(resolvedText to PROJECT_URL)
         }
 
@@ -165,6 +159,17 @@ class DiscordRPC(
 
         fun watchUrl(song: Song): String =
             "https://music.youtube.com/watch?v=${song.videoId}"
+
+        const val BUTTON_LABEL_MAX = 32
+
+        fun buttonLabel(template: String, fallback: String, song: Song): String {
+            val expanded = resolveVariables(template.ifEmpty { fallback }, song)
+                .ifBlank { fallback }
+            val count = expanded.codePointCount(0, expanded.length)
+            if (count <= BUTTON_LABEL_MAX) return expanded
+            val end = expanded.offsetByCodePoints(0, BUTTON_LABEL_MAX - 1)
+            return expanded.substring(0, end) + "…"
+        }
 
         fun resolveVariables(text: String, song: Song): String {
             return text
