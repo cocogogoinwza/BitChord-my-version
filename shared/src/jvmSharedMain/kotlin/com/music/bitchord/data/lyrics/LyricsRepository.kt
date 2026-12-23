@@ -299,6 +299,7 @@ object LyricsRepository {
 
     @Volatile
     private var cachedGitHubIndex: Map<String, String>? = null
+    private var cachedGitHubFiles: Map<String, String>? = null
 
     private fun String.cleanAlbumForSearch(): String? =
         replace(ATMOS_TAG, "").trim().takeIf { it.isNotEmpty() }
@@ -337,6 +338,30 @@ object LyricsRepository {
         return index["$tKey|$aKey"] ?: index[tKey]
     }
 
+    private suspend fun resolveFilenameFromFilesJson(
+        code: String,
+        get: suspend (String) -> String?,
+    ): String? {
+        val files = cachedGitHubFiles ?: run {
+            val raw = runCatching { get("${GITHUB_TTML_BASE}files.json") }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val parsed = runCatching {
+                val obj = JSONObject(raw)
+                buildMap {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k)
+                        if (v.isNotBlank()) put(k.uppercase(), v)
+                    }
+                }
+            }.getOrNull() ?: return null
+            cachedGitHubFiles = parsed
+            parsed
+        }
+        return files[code.uppercase()]
+    }
+
     private suspend fun tryLoadGitHubTtml(
         title: String,
         album: String?,
@@ -344,13 +369,17 @@ object LyricsRepository {
         isDolbyAtmos: Boolean,
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
+        val exactFile = resolveFilenameFromFilesJson(code, get)
         val safeTitle = sanitizeFileNamePart(title)
         val safeAlbum = sanitizeFileNamePart(album.orEmpty())
         val baseName = "$safeTitle - $safeAlbum [$code]"
-        val candidates = listOf(
-            "${baseName}_atmos.ttml" to true,
-            "$baseName.ttml" to false,
-        ).map { (fileName, isAtmosFile) ->
+        val candidates = buildList {
+            if (exactFile != null) {
+                add(exactFile to exactFile.endsWith("_atmos.ttml", ignoreCase = true))
+            }
+            add("${baseName}_atmos.ttml" to true)
+            add("$baseName.ttml" to false)
+        }.distinctBy { it.first }.map { (fileName, isAtmosFile) ->
             "$GITHUB_TTML_BASE${encodePathSegment(fileName)}" to isAtmosFile
         }
 
