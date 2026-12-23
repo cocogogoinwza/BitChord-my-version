@@ -334,7 +334,7 @@ object LyricsRepository {
  
         val tKey = title.normalizeIndexKey()
         val aKey = artist.normalizeIndexKey()
-        return index["$tKey|$aKey"]
+        return index["$tKey|$aKey"] ?: index[tKey]
     }
 
     private suspend fun tryLoadGitHubTtml(
