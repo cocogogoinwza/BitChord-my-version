@@ -93,7 +93,7 @@ fun splitArtists(raw: String): List<String> =
         .filter { it.isNotBlank() }
 
 private val VAULT_OR_EDITION_TAG = Regex(
-    """\s*[(\[]\s*(?:from the vault|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|bonus(?:\s+track)?(?:\s+edition)?)\s*[)\]]""",
+    """(?:\s*[(\[]\s*(?:from the vault|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|bonus(?:\s+track)?(?:\s+edition)?|single|ep)\s*[)\]]|\s*[-–—]\s*(?:single|ep)\s*$)""",
     RegexOption.IGNORE_CASE,
 )
 
