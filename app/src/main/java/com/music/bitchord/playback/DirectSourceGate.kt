@@ -214,8 +214,12 @@ object DirectSourceGate {
         }
         val lookup = running ?: fresh
         val waited = android.os.SystemClock.elapsedRealtime() - lookup.startedAtMs
-        return withTimeoutOrNull(LOOKUP_TIMEOUT_MS - waited) { lookup.work.await() }
+        val remaining = (LOOKUP_TIMEOUT_MS - waited).coerceAtLeast(MIN_WAIT_MS)
+        return withTimeoutOrNull(remaining) { lookup.work.await() }
     }
+
+    /** Minimum wait for a caller joining an already-running lookup so it never returns null immediately. */
+    private const val MIN_WAIT_MS = 5_000L
 
     /**
      * YouTube's runtimes for tracks queued without one, looked up for the

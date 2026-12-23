@@ -6994,11 +6994,26 @@ class PlaybackService : MediaLibraryService() {
             .getOrNull()
         if (direct != null) return Resolved.Module(direct)
         val running = DirectSourceGate.stillLooking(videoId)
+        if (running != null) {
+            TrackLog.d(
+                "BitChord",
+                "addon lookup still running for '${target.title}'; waiting before falling back to YouTube",
+                about = videoId,
+            )
+            val late = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(DirectSourceGate.LOOKUP_TIMEOUT_MS) {
+                    running.await()
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                TrackLog.d("BitChord", "late direct lookup failed for '${target.title}': ${it.message}", about = videoId)
+            }.getOrNull()
+            if (late != null) return Resolved.Module(late)
+        }
         TrackLog.d(
             "BitChord",
             if (running != null) {
-                "no addon answered for '${target.title}' within " +
-                    "${DirectSourceGate.LOOKUP_TIMEOUT_MS / 1000}s; starting it on YouTube and still looking"
+                "no addon answered for '${target.title}' within extended wait; starting it on YouTube and still looking"
             } else {
                 "no addon served '${target.title}' directly; playing it from YouTube"
             },
