@@ -1,5 +1,6 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.DebugLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -10,7 +11,9 @@ import java.util.concurrent.TimeUnit
 
 object BetterLyrics {
 
+    private const val TAG = "BetterLyrics"
     private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
+    private const val KUGOU = "https://lyrics-api.boidu.dev/kugou/getLyrics"
     private const val PORTATO = "https://lyrics-api.boidu.dev/qq/getLyrics"
 
     private val cleanClient by lazy {
@@ -31,7 +34,10 @@ object BetterLyrics {
         durationMs: Long,
         album: String? = null,
         isDolbyAtmos: Boolean = false,
-    ): List<LyricLine>? = fetchWithFallback(BASE, title, artist, durationMs, album, isDolbyAtmos)
+    ): List<LyricLine>? =
+        fetchWithFallback(BASE, title, artist, durationMs, album, isDolbyAtmos)
+            ?.takeIf { it.isNotEmpty() }
+            ?: fetchWithFallback(KUGOU, title, artist, durationMs, album, isDolbyAtmos)
 
     suspend fun portato(
         title: String,
@@ -107,8 +113,15 @@ object BetterLyrics {
                 .header("Accept", "application/json")
                 .build()
             cleanClient.newCall(request).execute().use { res ->
-                if (res.isSuccessful) res.body?.string() else null
+                if (res.isSuccessful) {
+                    res.body?.string()
+                } else {
+                    DebugLog.w(TAG, "HTTP ${res.code} for $url")
+                    null
+                }
             }
+        }.onFailure { err ->
+            DebugLog.w(TAG, "Request failed for $url: ${err.message}")
         }.getOrNull() ?: return null
 
         val lines = ProviderLyrics.parse(rawBody, isDolbyAtmos) ?: return null

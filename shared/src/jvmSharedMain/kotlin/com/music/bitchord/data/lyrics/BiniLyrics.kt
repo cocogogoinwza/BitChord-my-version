@@ -88,7 +88,7 @@ object BiniLyrics {
 
                 // เก็บตัวสำรอง Stereo ไว้ก่อนเสมอตั้งแต่รอบแรกที่เจอ (ใช้ durationMs จริงในการคัดกรองเสมอ)
                 if (stereoFallback == null) {
-                    stereoFallback = best(results, attempt.title, attempt.artist, durationMs)
+                    stereoFallback = best(results, cleanTitle, artist, durationMs)
                 }
 
                 // ถ้าไม่ได้เล่น Atmos เจอแล้วคืนค่าทันที
@@ -98,7 +98,7 @@ object BiniLyrics {
 
                 // ถ้าเล่น Atmos ให้สแกนหาตัวที่มี spatialOffset
                 if (isDolbyAtmos) {
-                    val atmosHit = pickAtmosHit(results, attempt.title, attempt.artist, durationMs)
+                    val atmosHit = pickAtmosHit(results, cleanTitle, artist, durationMs)
                     if (atmosHit != null) return@withTimeoutOrNull atmosHit
                 }
             }

@@ -111,13 +111,27 @@ import kotlin.math.abs
         durationMs: Long,
         get: suspend (String) -> String?,
     ): List<Hit> {
-        val url = "${BASE}search.json".toHttpUrl().newBuilder()
-            .addQueryParameter("q", "$title$artist".trim())
-            .build()
-        val body = get(url.toString()) ?: return emptyList()
-        val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
-            ?: return emptyList()
-        return matchingHits(hits, title, artist, durationMs)
+        val bareTitle = title.replace(BRACKETED, " ")
+            .substringBefore(" - ")
+            .replace(WHITESPACE, " ")
+            .trim()
+        val queries = listOfNotNull(
+            "$title $artist".trim().takeIf { it.isNotEmpty() },
+            bareTitle.takeIf { it.isNotEmpty() && !it.equals(title.trim(), ignoreCase = true) }
+                ?.let { "$it $artist".trim() },
+        ).distinct()
+
+        for (query in queries) {
+            val url = "${BASE}search.json".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .build()
+            val body = get(url.toString()) ?: continue
+            val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
+                ?.takeIf { it.isNotEmpty() } ?: continue
+            val matched = matchingHits(hits, title, artist, durationMs)
+            if (matched.isNotEmpty()) return matched
+        }
+        return emptyList()
     }
 
     private fun matchingHits(hits: List<Hit>, title: String, artist: String, durationMs: Long): List<Hit> {
