@@ -12,6 +12,11 @@ enum class LyricsSource(
         detail = "Personal Apple Music Atmos & Stereo TTML vault",
         wordSynced = true,
     ),
+    BANANA_MUSIC(
+        label = "Banana Music",
+        detail = "Apple Music TTML & plain lyrics backup",
+        wordSynced = true,
+    ),
     BETTER_LYRICS(
         label = "BetterLyrics",
         detail = "Apple Music timings, word by word",

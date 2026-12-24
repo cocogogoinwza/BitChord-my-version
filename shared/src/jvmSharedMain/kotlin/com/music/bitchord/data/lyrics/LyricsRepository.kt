@@ -427,6 +427,7 @@ object LyricsRepository {
     ): List<LyricLine>? {
         val found = when (source) {
             LyricsSource.MY_GITHUB -> fetchFromPersonalGitHub(title, artist, album, isrc, isDolbyAtmos, get)
+            LyricsSource.BANANA_MUSIC -> BananaMusic.lyrics(title, artist, album, isrc, isDolbyAtmos)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album, isDolbyAtmos)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album, isDolbyAtmos)
