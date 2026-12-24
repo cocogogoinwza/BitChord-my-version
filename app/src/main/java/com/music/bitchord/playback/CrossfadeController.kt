@@ -1562,7 +1562,13 @@ class CrossfadeController(
         rampStep = 0
         render = renderStyle
         planInFlight = plan
-        armDeadline = SystemClock.elapsedRealtime() + ARM_TIMEOUT_MS + rampSteps * beatMs
+        val defaultArmWaitMs = ARM_TIMEOUT_MS + rampSteps * beatMs
+        val maxWaitMs = if (endMs > out.currentPosition) {
+            (endMs - out.currentPosition - (fade / 2L)).coerceAtLeast(3_000L)
+        } else {
+            defaultArmWaitMs
+        }
+        armDeadline = SystemClock.elapsedRealtime() + minOf(defaultArmWaitMs, maxWaitMs)
         handedOff = false
         outgoing = out
         incoming = into
@@ -1751,7 +1757,10 @@ class CrossfadeController(
         // Paused while armed: the transition is no longer imminent, and holding
         // a prepared decoder open against a stopped player is worse than arming
         // again when playback resumes.
-        if (!out.playWhenReady) return bail()
+        if (!out.playWhenReady) {
+            Log.d(TAG, "arming bail: out paused (pos=${out.currentPosition}, fadeEnd=$fadeEndMs, inState=${into.playbackState})")
+            return bail()
+        }
 
         val expired = SystemClock.elapsedRealtime() > armDeadline
         val ready = into.playbackState == Player.STATE_READY
@@ -1759,7 +1768,10 @@ class CrossfadeController(
         // A standby that never got the incoming track ready has nothing to fade
         // up. Give up and let the queue move on plainly rather than fading into
         // silence.
-        if (expired && !ready) return bail()
+        if (expired && !ready) {
+            Log.d(TAG, "arming bail: incoming not ready (inState=${into.playbackState}, pos=${out.currentPosition}, fadeEnd=$fadeEndMs, fade=$fadeMs)")
+            return bail()
+        }
 
         // Both sinks write seconds ahead of the speaker. The standby fills its
         // whole buffer while it waits here, so its filter has to be at the
