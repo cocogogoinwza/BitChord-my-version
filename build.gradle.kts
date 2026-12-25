@@ -41,8 +41,12 @@ buildscript {
  * No "v" in the name — the in-app updater reads it as a number; the "v" is the
  * release tag's alone.
  */
-extra["bitchordVersionCode"] = 48
-extra["bitchordVersionName"] = "1.12"
+val baseVersionCode = 48
+val baseVersionName = "1.12"
+extra["bitchordVersionCode"] =
+    findProperty("bitchordVersionCode")?.toString()?.trim()?.toIntOrNull() ?: baseVersionCode
+extra["bitchordVersionName"] =
+    findProperty("bitchordVersionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: baseVersionName
 
 /*
  * Bump this by hand before cutting each sideloaded test build ("beta2",
