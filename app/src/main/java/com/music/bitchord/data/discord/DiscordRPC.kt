@@ -18,15 +18,35 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Publishes what's playing to Discord as a Rich Presence activity.
+ *
+ * This talks to Discord as a *user*, over the same gateway its own client
+ * uses — there is no official API for a third-party app to set a user's
+ * presence, so the token in [token] is the account's own bearer token and the
+ * socket identifies itself as Discord's web client in Android Chrome, the
+ * session the token was signed in on (see [SuperProperties]). That is
+ * the only way this feature can exist, and it is why the settings screen warns
+ * about it before asking for a login.
+ *
+ * The presence Discord renders from one [updateSong] call:
+ *
+ * ```
+ *   Listening to BitChord          <- activityName, or the app's own name
+ *   ┌────┐  Song title             <- details
+ *   │art │  Artist                 <- state
+ *   └────┘  Hi-Res Lossless · FLAC · 4608 kbps · 24-bit · 96 kHz
+ *           ▁▁▁▁▁▁ 1:04 / 3:47     <- from the timestamps
+ *   [ Listen on YouTube Music ]    <- button 1
+ *   [ Visit BitChord           ]   <- button 2
+ * ```
  */
 class DiscordRPC(
     val context: Context,
     token: String,
 ) : KizzyRPC(
     token = token,
-    os = "Android",
-    browser = "Discord Android",
-    device = android.os.Build.DEVICE,
+    os = SuperProperties.OS,
+    browser = SuperProperties.BROWSER,
+    device = "",
     userAgent = SuperProperties.userAgent,
     superPropertiesBase64 = SuperProperties.superPropertiesBase64,
 ) {
@@ -147,7 +167,7 @@ class DiscordRPC(
         context.getString(R.string.app_name).removeSuffix(" Dev")
 
     companion object {
-        const val PROJECT_URL = "https://github.com/kushagrasinghx/BitChord"
+        const val PROJECT_URL = "https://github.com/TeamBitChord/BitChord"
 
         const val DEFAULT_BUTTON_1 = "Listen on YouTube Music"
         const val DEFAULT_BUTTON_2 = "Visit BitChord"
