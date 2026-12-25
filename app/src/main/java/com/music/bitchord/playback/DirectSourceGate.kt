@@ -160,6 +160,11 @@ object DirectSourceGate {
         readyCheck?.let { (id, ready, at) ->
             if (id == item.mediaId && (ready || now - at < READY_RECHECK_MS)) return ready
         }
+        val chosen = StreamChoice.of(item.mediaId)
+        if (chosen != null && StreamContainer.isManifest(chosen.url)) {
+            readyCheck = Triple(item.mediaId, true, now)
+            return true
+        }
         // Or the whole file, for a track shorter than the threshold.
         val ready = AudioCache.cachedPrefixBytes(uri) >= READY_BYTES || AudioCache.isFullyCached(uri)
         readyCheck = Triple(item.mediaId, ready, now)

@@ -321,7 +321,7 @@ private const val MESH_REFRESH_MS = 3_000L
  * thread; each lands as a short fade from whatever is on screen — see
  * [ArtworkMeshBackdrop]'s live fade.
  */
-private const val MESH_LIVE_REFRESH_MS = 100L
+private const val MESH_LIVE_REFRESH_MS = 3_000L
 
 /**
  * The longest edge of a frame read for the live mesh. Six cells a side need

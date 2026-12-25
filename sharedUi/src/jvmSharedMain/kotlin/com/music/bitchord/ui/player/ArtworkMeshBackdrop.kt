@@ -480,7 +480,12 @@ internal fun ArtworkMeshBackdrop(
         val interrupted = incoming != null
         incoming?.let { pending ->
             val base = shown
-            shown = if (base != null && !fadingToFallback) blendedMesh(base, pending, fade.value) else pending
+            shown = if (base != null && !fadingToFallback) {
+                val amount = fade.value
+                withContext(Dispatchers.Default) { blendedMesh(base, pending, amount) }
+            } else {
+                pending
+            }
         }
         incoming = null
         fadingToFallback = false

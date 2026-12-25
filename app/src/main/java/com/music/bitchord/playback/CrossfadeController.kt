@@ -1683,9 +1683,10 @@ class CrossfadeController(
         // whole buffer while it waits here, so its filter has to be at the
         // blend's opening position before that audio is written, not once the
         // fade starts — otherwise the incoming track's first seconds are heard
-        // unfiltered. The outgoing sink crosses into the blend its lead before
-        // the listener does, and its filter has to start moving then.
-        val outgoingAt = if (fadeMs > 0L && fadeEndMs > 0L) {
+        // unfiltered. Only move the outgoing filter/echo once the incoming
+        // standby is actually ready, so a buffering incoming track never leaves
+        // the outgoing song stuck under a filter or echo cut.
+        val outgoingAt = if (ready && fadeMs > 0L && fadeEndMs > 0L) {
             (out.currentPosition + tracks.outgoingLeadMs() - (fadeEndMs - fadeMs)).toFloat() / fadeMs
         } else {
             0f
@@ -1696,9 +1697,15 @@ class CrossfadeController(
         // Wait for the track to actually reach the fade point. [fadeEndMs] is
         // the track's own duration in standard mode, or a Automix plan's
         // analyzed mix-out anchor when it ends before the file does.
-        val atFadePoint = fadeEndMs <= 0L || fadeEndMs - out.currentPosition <= fadeMs
+        val fadeStartMs = fadeEndMs - fadeMs
+        val atFadePoint = fadeEndMs <= 0L || out.currentPosition >= fadeStartMs
         if (!atFadePoint) return
-        if (ready) startFade()
+        if (ready) {
+            startFade()
+        } else if (fadeEndMs > 0L && out.currentPosition >= fadeStartMs + 2_000L) {
+            Log.d(TAG, "arming bail: incoming still not ready 2s past fade start (inState=${into.playbackState}, pos=${out.currentPosition}, fadeEnd=$fadeEndMs, fade=$fadeMs)")
+            bail()
+        }
     }
 
     /**
@@ -1918,8 +1925,16 @@ class CrossfadeController(
         // analysed anchor. In that case the outgoing deck must still reach
         // zero before its final sample instead of remaining loud and appearing
         // to stop. Normally this is zero and incoming timing remains authority.
-        val outRemaining = out.duration.takeIf { it != C.TIME_UNSET && it > 0L }?.minus(outPos.toLong())
-        val endDrivenProgress = outRemaining?.let {
+        val outDuration = out.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+        val outRemaining = outDuration?.minus(outPos.toLong())
+        val effectiveEndMs = when {
+            outDuration != null && fadeEndMs > 0L -> minOf(outDuration, fadeEndMs)
+            outDuration != null -> outDuration
+            fadeEndMs > 0L -> fadeEndMs
+            else -> null
+        }
+        val mixRemaining = effectiveEndMs?.minus(outPos.toLong())
+        val endDrivenProgress = mixRemaining?.let {
             ((span - it).toFloat() / span).coerceIn(0f, 1f)
         } ?: 0f
         // A style that brings the next song in partway (an echo out) starts it

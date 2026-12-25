@@ -475,11 +475,11 @@ internal fun AndroidCanvasArtworkPlayer(
     // it stopping there left the two out of step.
     LaunchedEffect(
         rendered, refreshFrameEveryMs, frameCapturePx, clipAspect, contentMode, alignPortraitTop,
-        foreground, pausedForTransition,
+        foreground, isPlaying, pausedForTransition,
     ) {
         val interval = refreshFrameEveryMs ?: return@LaunchedEffect
         if (frameCapturePx <= 0) return@LaunchedEffect
-        if (!rendered || !foreground || pausedForTransition) return@LaunchedEffect
+        if (!rendered || !foreground || !isPlaying || pausedForTransition) return@LaunchedEffect
         while (isActive) {
             delay(interval)
             val view = textureView ?: continue

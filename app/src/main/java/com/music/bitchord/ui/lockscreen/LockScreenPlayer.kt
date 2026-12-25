@@ -183,7 +183,7 @@ private val LYRICS_FADE_TOP = 120.dp
 private val LYRICS_FADE_BOTTOM = 80.dp
 
 /** How often a playing motion cover hands a frame to the backdrop, so its colour follows the clip. */
-private const val LIVE_BACKDROP_REFRESH_MS = 100L
+private const val LIVE_BACKDROP_REFRESH_MS = 3_000L
 
 /** The longest edge of those frames: nothing finer survives the blur. */
 private const val LIVE_BACKDROP_CAPTURE_PX = 64

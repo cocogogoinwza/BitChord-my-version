@@ -187,27 +187,57 @@ object MixPlanner {
     private fun usableGrid(a: TrackAnalysis, outgoing: Boolean): MixGrid? =
         gridFor(a, outgoing)?.takeIf { it.confidence >= MIN_GRID_CONFIDENCE }
 
-    /** The song's energy (0-1 of its peak) at [t], over 16-beat windows as the desktop's curve. */
-    private fun energyAt(a: TrackAnalysis, grid: MixGrid?, t: Double): Double {
-        val curve = a.energyCurve
-        if (curve.isEmpty()) return 0.5
-        val window = grid?.let { it.beatSec * 16 } ?: 4.0
-        fun windowAt(k: Int): Double? {
-            val from = k * window
-            val to = from + window
-            var sum = 0.0
-            var n = 0
-            for (s in curve) if (s.time >= from && s.time < to) {
-                sum += s.energy
-                n++
+    /** Precomputed 16-beat energy windows and peak for one track, avoiding repeated O(N^2) scans per tick. */
+    private class EnergyProfile(a: TrackAnalysis, grid: MixGrid?) {
+        private val curve = a.energyCurve
+        private val window = grid?.let { it.beatSec * 16 } ?: 4.0
+        private val last: Int
+        private val means: DoubleArray
+        private val counts: IntArray
+        private val peak: Double
+
+        init {
+            if (curve.isEmpty() || !(window > 0.0)) {
+                last = -1
+                means = DoubleArray(0)
+                counts = IntArray(0)
+                peak = 0.0
+            } else {
+                last = max(0, (curve.last().time / window).toInt())
+                val size = last + 1
+                val sums = DoubleArray(size)
+                val cnt = IntArray(size)
+                for (s in curve) {
+                    val idx = floor(s.time / window).toInt()
+                    if (idx in 0 until size) {
+                        sums[idx] += s.energy
+                        cnt[idx]++
+                    }
+                }
+                var maxMean = 0.0
+                for (i in 0 until size) {
+                    if (cnt[i] > 0) {
+                        val m = sums[i] / cnt[i]
+                        sums[i] = m
+                        if (m > maxMean) maxMean = m
+                    }
+                }
+                means = sums
+                counts = cnt
+                peak = maxMean
             }
-            return if (n > 0) sum / n else null
         }
-        val last = (curve.last().time / window).toInt()
-        val peak = (0..last).mapNotNull(::windowAt).maxOrNull()?.takeIf { it > 0 } ?: return 0.5
-        val k = floor(t / window).toInt().coerceIn(0, last)
-        val here = windowAt(k) ?: curve.minByOrNull { abs(it.time - t) }!!.energy
-        return (here / peak).coerceIn(0.0, 1.0)
+
+        fun at(t: Double): Double {
+            if (curve.isEmpty() || peak <= 0.0 || last < 0) return 0.5
+            val k = floor(t / window).toInt().coerceIn(0, last)
+            val here = if (counts[k] > 0) {
+                means[k]
+            } else {
+                curve.minByOrNull { abs(it.time - t) }!!.energy
+            }
+            return (here / peak).coerceIn(0.0, 1.0)
+        }
     }
 
     /**
@@ -344,6 +374,7 @@ object MixPlanner {
         val inConf = if (haveAnalysis) into.headBeats?.confidence else null
         val outKey = camelot(out.key)
         val inKey = camelot(into.key)
+        val inEnergy = if (haveAnalysis) EnergyProfile(into, inGrid) else null
         val facts = PairFacts(
             haveAnalysis = haveAnalysis,
             outGrid = outGrid != null,
@@ -355,7 +386,7 @@ object MixPlanner {
             soft = haveAnalysis && (
                 (outConf != null && outConf < SOFT_BEAT_CONFIDENCE) || (inConf != null && inConf < SOFT_BEAT_CONFIDENCE)
                 ),
-            strongEntry = haveAnalysis && energyAt(into, inGrid, probeIn) >= STRONG_ENTRY,
+            strongEntry = inEnergy != null && inEnergy.at(probeIn) >= STRONG_ENTRY,
             runwaySec = runwaySec,
             barsAvailable = barsAvailable,
             outId = input.outId,
@@ -420,15 +451,18 @@ object MixPlanner {
                     entries = listOf(inAnchor)
                 }
 
+                val outEnergy = EnergyProfile(out, outGrid)
+                val scoredInEnergy = inEnergy ?: EnergyProfile(into, inGrid)
                 var bestX = exits[0]
                 var bestY = entries[0]
                 var bestScore = Double.NEGATIVE_INFINITY
                 for (x in exits) {
                     val vOut = sungShare(out.vocalWindows, x, x + blendIn) ?: 0.0
+                    val eOut = outEnergy.at(x)
                     for (y in entries) {
                         val vIn = if (haveAnalysis) sungShare(into.vocalWindows, y, y + inSpan) ?: 0.0 else 0.0
                         val score =
-                            0.6 * (1 - abs(energyAt(out, outGrid, x) - energyAt(into, inGrid, y))) -
+                            0.6 * (1 - abs(eOut - scoredInEnergy.at(y))) -
                                 0.25 * min(1.0, abs(x - anchor) / SCORE_SPAN_SEC) -
                                 0.15 * min(1.0, abs(y - inAnchor) / SCORE_SPAN_SEC) -
                                 0.4 * vOut * vIn
