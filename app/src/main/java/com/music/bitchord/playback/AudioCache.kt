@@ -1272,7 +1272,7 @@ object AudioCache {
                 // The same hold the resolver applies, so a track prepared early
                 // for a gapless start is not searched for before its window.
                 DirectSourceGate.awaitOpen(videoId)
-                val addon = runCatching { DirectSourceGate.lookup(videoId, SourceResolver.targetIn(uri)) }
+                val addon = runCatching { DirectSourceGate.lookupForPlayback(videoId, SourceResolver.targetIn(uri)) }
                     .onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
                         TrackLog.d(TAG, "direct lookup failed for $videoId: ${it.message}", about = videoId)
@@ -1576,15 +1576,11 @@ object AudioCache {
                         TrackLog.d(TAG, "direct read-ahead lookup failed for $id: ${it.message}", about = id)
                     }
                     .getOrNull()
-                val stream = addon ?: runCatching {
-                    val url = StreamResolver.resolve(id)
-                    SourceStream(url, headers = StreamResolver.mediaHeadersFor(url))
-                }
-                    .onFailure {
-                        if (it is kotlinx.coroutines.CancellationException) throw it
-                        TrackLog.d(TAG, "direct read-ahead could not resolve $id: ${it.message}", about = id)
-                    }
-                    .getOrNull()
+                    // Never pin YouTube Opus during background read-ahead:
+                    // if the addon lookup is still running past 15s, it keeps
+                    // running in DirectSourceGate.scope and playback's
+                    // lookupForPlayback() will join it directly instead of
+                    // hitting a stale YouTube StreamChoice.
                     ?: return@launch
                 if (StreamChoice.of(id) == null) {
                     // An addon pinned over YouTube's Opus from an earlier play
@@ -1593,14 +1589,13 @@ object AudioCache {
                     // Opus goes first, or the addon is not pinned at all and
                     // playback's own open settles it.
                     val key = cacheKeyOf(Uri.parse("bitchord://watch?v=$id"))
-                    if (addon != null && heldByYouTube(key)) dropYouTubeEntry(key, id)
-                    if (addon != null && heldByYouTube(key)) return@launch
-                    StreamChoice.remember(id, stream, substituted = addon != null)
-                    if (addon == null) DirectSourceGate.startedOnYouTube(id, upcoming.target)
+                    if (heldByYouTube(key)) dropYouTubeEntry(key, id)
+                    if (heldByYouTube(key)) return@launch
+                    StreamChoice.remember(id, addon, substituted = true)
                 }
             }
             val chosen = StreamChoice.of(id)
-            if (chosen == null || !com.music.bitchord.playback.StreamContainer.isManifest(chosen.url)) {
+            if (chosen != null && !com.music.bitchord.playback.StreamContainer.isManifest(chosen.url)) {
                 fetch(id, 0, PRELOAD_BYTES)
             }
         }

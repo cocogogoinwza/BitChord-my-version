@@ -203,7 +203,10 @@ object DirectSourceGate {
      * however late the caller joined it. Null means no addon had it in time,
      * and the caller falls back to YouTube and says so with [startedOnYouTube].
      */
-    suspend fun lookup(videoId: String, target: TrackMatcher.Target): SourceStream? {
+    /** Maximum time active playback waits for an addon lookup (matches AddonClient callTimeout). */
+    const val PLAYBACK_WAIT_TIMEOUT_MS = 45_000L
+
+    private fun startOrJoinLookup(videoId: String, target: TrackMatcher.Target): Lookup {
         val fresh = Lookup(
             work = scope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
                 SourceResolver.directStream(target, lengthOf = { youTubeLength(videoId) })
@@ -217,9 +220,26 @@ object DirectSourceGate {
             fresh.work.invokeOnCompletion { lookups.remove(videoId, fresh) }
             fresh.work.start()
         }
-        val lookup = running ?: fresh
+        return running ?: fresh
+    }
+
+    suspend fun lookup(videoId: String, target: TrackMatcher.Target): SourceStream? {
+        val lookup = startOrJoinLookup(videoId, target)
         val waited = android.os.SystemClock.elapsedRealtime() - lookup.startedAtMs
         val remaining = (LOOKUP_TIMEOUT_MS - waited).coerceAtLeast(MIN_WAIT_MS)
+        return withTimeoutOrNull(remaining) { lookup.work.await() }
+    }
+
+    /**
+     * Patient lookup for active playback: joins any in-flight prefetch lookup
+     * without restarting it and waits up to [PLAYBACK_WAIT_TIMEOUT_MS] so
+     * playback only falls back to YouTube when addons genuinely miss or fail.
+     * Cancels immediately if the caller's loader thread is interrupted on skip.
+     */
+    suspend fun lookupForPlayback(videoId: String, target: TrackMatcher.Target): SourceStream? {
+        val lookup = startOrJoinLookup(videoId, target)
+        val waited = android.os.SystemClock.elapsedRealtime() - lookup.startedAtMs
+        val remaining = (PLAYBACK_WAIT_TIMEOUT_MS - waited).coerceAtLeast(LOOKUP_TIMEOUT_MS)
         return withTimeoutOrNull(remaining) { lookup.work.await() }
     }
 

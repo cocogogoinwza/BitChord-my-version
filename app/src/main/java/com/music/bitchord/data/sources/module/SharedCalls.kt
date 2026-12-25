@@ -88,16 +88,22 @@ internal class SharedCalls<T>(
                 live
             } else {
                 if (entries.size >= MAX_ENTRIES) prune()
-                Pending(
-                    scope.async {
-                        try {
+                lateinit var pending: Pending<T>
+                pending = Pending(
+                    scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                        val result = try {
                             produce()
                         } catch (error: Throwable) {
                             Result.failure(error)
                         }
+                        if (result.isFailure) entries.remove(key, pending)
+                        result
                     },
                     now(),
-                ).also { entries[key] = it }
+                )
+                entries[key] = pending
+                pending.work.start()
+                pending
             }
         }
         return try {
