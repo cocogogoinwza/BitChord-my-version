@@ -8,7 +8,6 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -47,6 +46,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -91,11 +91,15 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.RenderEffect
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -141,6 +145,8 @@ import com.music.bitchord.data.lyrics.LyricAlignment
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.lyrics.translationLanguageName
+import com.music.bitchord.ui.graphics.FADE_CURVE_STOPS
+import com.music.bitchord.ui.graphics.smootherStep
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.Haptics
 import com.music.bitchord.ui.haptics.rememberHaptics
@@ -149,6 +155,7 @@ import com.music.bitchord.ui.rememberIsForeground
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
@@ -401,6 +408,47 @@ private val GAP_ROW_SPACING = 16.dp
  */
 private val LINE_FALLOFF_ALPHA = floatArrayOf(1f, 0.8f, 0.7f, 0.58f, 0.46f)
 private val LINE_FALLOFF_BLUR = arrayOf(0.dp, 1.dp, 1.dp, 1.7.dp, 2.4.dp)
+
+private const val LYRIC_BLUR_STEP_DP = 0.1f
+internal val LYRIC_BLUR_MAX_STEPS =
+    (LINE_FALLOFF_BLUR.maxOf { it.value } / LYRIC_BLUR_STEP_DP).roundToInt()
+
+internal fun lyricBlurStep(blurDp: Float): Int {
+    if (!blurDp.isFinite() || blurDp <= LYRIC_BLUR_STEP_DP * 0.5f) return 0
+    return (blurDp / LYRIC_BLUR_STEP_DP).roundToInt().coerceIn(0, LYRIC_BLUR_MAX_STEPS)
+}
+
+internal fun lyricBlurDpForStep(step: Int): Float =
+    step.coerceIn(0, LYRIC_BLUR_MAX_STEPS) * LYRIC_BLUR_STEP_DP
+
+/**
+ * Panel-wide cache of `0.1.dp`-quantized [BlurEffect] instances so rows animate
+ * blur smoothly inside their existing [graphicsLayer] with zero per-frame allocations.
+ */
+@Stable
+internal class LyricBlurCache(
+    private val density: Float,
+    private val blurSupported: Boolean = renderEffectBlurSupported,
+    private val factory: (Float) -> RenderEffect = { radiusPx ->
+        BlurEffect(radiusPx, radiusPx, TileMode.Decal)
+    },
+) {
+    private val effects = arrayOfNulls<RenderEffect>(LYRIC_BLUR_MAX_STEPS + 1)
+
+    fun effectFor(blurDp: Float): RenderEffect? {
+        if (!blurSupported || density <= 0f) return null
+        val step = lyricBlurStep(blurDp)
+        if (step == 0) return null
+        return effects[step] ?: run {
+            val radiusPx = lyricBlurDpForStep(step) * density
+            if (radiusPx <= 0f) {
+                null
+            } else {
+                factory(radiusPx).also { effects[step] = it }
+            }
+        }
+    }
+}
 
 /**
  * The same falloff for a phone, where the sung line is read from the top and
@@ -1817,6 +1865,135 @@ internal fun rememberPlayerControlsOnScroll(
     }
 }
 
+private val LYRICS_EDGE_FADE = 28.dp
+// Covers max scroll stagger offset (~10dp) plus unbounded blur bleed (~7.2dp)
+// so a row drawn slightly outside its layout bounds still triggers the edge fade.
+private val LYRICS_EDGE_FADE_MARGIN = 20.dp
+
+private val LYRICS_TOP_FADE_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
+    val t = i / FADE_CURVE_STOPS.toFloat()
+    t to Color.Black.copy(alpha = smootherStep(t))
+}
+
+private val LYRICS_BOTTOM_FADE_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
+    val t = i / FADE_CURVE_STOPS.toFloat()
+    t to Color.Black.copy(alpha = 1f - smootherStep(t))
+}
+
+internal data class LyricsEdgeFadeBands(
+    val top: Boolean,
+    val bottom: Boolean,
+)
+
+internal fun computeLyricsEdgeFadeBands(
+    firstItemTopPx: Float?,
+    lastItemBottomPx: Float?,
+    topFadePx: Float,
+    bottomFadeTopPx: Float,
+    marginPx: Float,
+): LyricsEdgeFadeBands {
+    if (firstItemTopPx == null || lastItemBottomPx == null) {
+        return LyricsEdgeFadeBands(top = false, bottom = false)
+    }
+    return LyricsEdgeFadeBands(
+        top = firstItemTopPx < topFadePx + marginPx,
+        bottom = lastItemBottomPx > bottomFadeTopPx - marginPx,
+    )
+}
+
+/**
+ * Applies vertical edge fades only to the top and bottom [edgeFade] strips
+ * that actually intersect visible rows, leaving the middle viewport directly on
+ * the main framebuffer without a full-screen `CompositingStrategy.Offscreen` FBO.
+ */
+private fun Modifier.lyricsFadingEdges(
+    listState: LazyListState,
+    edgeFade: Dp = LYRICS_EDGE_FADE,
+): Modifier = drawWithCache {
+    val widthPx = size.width
+    val heightPx = size.height
+    val fadePx = edgeFade.toPx().roundToInt().toFloat()
+        .coerceIn(0f, floor(heightPx / 2f).coerceAtLeast(0f))
+    val bottomTop = (heightPx - fadePx).coerceAtLeast(fadePx)
+    val bottomHeight = (heightPx - bottomTop).coerceAtLeast(0f)
+    val marginPx = LYRICS_EDGE_FADE_MARGIN.toPx()
+    val paint = Paint()
+    val topBounds = Rect(0f, 0f, widthPx, fadePx)
+    val bottomBounds = Rect(0f, bottomTop, widthPx, heightPx)
+    val topBrush = if (fadePx > 0f) {
+        Brush.verticalGradient(*LYRICS_TOP_FADE_STOPS, startY = 0f, endY = fadePx)
+    } else {
+        null
+    }
+    val bottomBrush = if (bottomHeight > 0f) {
+        Brush.verticalGradient(*LYRICS_BOTTOM_FADE_STOPS, startY = bottomTop, endY = heightPx)
+    } else {
+        null
+    }
+
+    onDrawWithContent {
+        if (fadePx <= 0f || widthPx <= 0f || heightPx <= 0f) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        val layoutInfo = listState.layoutInfo
+        val visibleItems = layoutInfo.visibleItemsInfo
+        val firstItemTopPx = visibleItems.firstOrNull()?.let {
+            (it.offset - layoutInfo.viewportStartOffset).toFloat()
+        }
+        val lastItemBottomPx = visibleItems.lastOrNull()?.let {
+            (it.offset + it.size - layoutInfo.viewportStartOffset).toFloat()
+        }
+        val bands = computeLyricsEdgeFadeBands(
+            firstItemTopPx = firstItemTopPx,
+            lastItemBottomPx = lastItemBottomPx,
+            topFadePx = fadePx,
+            bottomFadeTopPx = bottomTop,
+            marginPx = marginPx,
+        )
+        val fadeTop = bands.top && topBrush != null
+        val fadeBottom = bands.bottom && bottomBrush != null
+        val midTop = if (fadeTop) fadePx else 0f
+        val midBottom = if (fadeBottom) bottomTop else heightPx
+
+        if (midTop == 0f && midBottom == heightPx) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        if (midBottom > midTop) {
+            clipRect(left = 0f, top = midTop, right = widthPx, bottom = midBottom) {
+                this@onDrawWithContent.drawContent()
+            }
+        }
+        if (fadeTop) {
+            clipRect(left = 0f, top = 0f, right = widthPx, bottom = fadePx) {
+                drawContext.canvas.withSaveLayer(topBounds, paint) {
+                    this@onDrawWithContent.drawContent()
+                    drawRect(
+                        brush = topBrush,
+                        topLeft = Offset.Zero,
+                        size = Size(widthPx, fadePx),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+        }
+        if (fadeBottom) {
+            clipRect(left = 0f, top = bottomTop, right = widthPx, bottom = heightPx) {
+                drawContext.canvas.withSaveLayer(bottomBounds, paint) {
+                    this@onDrawWithContent.drawContent()
+                    drawRect(
+                        brush = bottomBrush,
+                        topLeft = Offset(0f, bottomTop),
+                        size = Size(widthPx, bottomHeight),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /**
  * Apple Music's lyrics view: big tight type, the playing line crisp and
  * everything else falling out of focus the further it is from it. Blur needs
@@ -1946,6 +2123,8 @@ internal fun LyricsPanel(
 
     val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
         renderEffectBlurSupported
+    val blurDensity = LocalDensity.current.density
+    val blurCache = remember(blurDensity) { LyricBlurCache(blurDensity) }
 
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
@@ -2126,7 +2305,7 @@ internal fun LyricsPanel(
             // below takes taps at the initial pass, so while a pick is open it
             // would swallow every choice before the row ever saw it.
             .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
-            .fadingEdges(),
+            .lyricsFadingEdges(listState),
         // Each row carries GLOW_ROOM of its own inset for the halo, so the
         // list hands that much back — otherwise the lines would sit a glow's
         // width further apart and further in than they used to.
@@ -2192,24 +2371,17 @@ internal fun LyricsPanel(
             // the same floor rather than fading to nothing.
             val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
             val step = distance.coerceAtMost(falloff.lastIndex)
-            // Quantize blur in 0.5dp steps so RenderEffect.createBlurEffect is
-            // not re-allocated 60-120 times per second across every visible row
-            // during line handovers; alpha & scale still animate every frame in
-            // graphicsLayer without recomposition.
-            val blurState = animateDpAsState(
+            // Animate blur as a raw float and apply a cached RenderEffect inside each
+            // row's existing graphicsLayer so handovers run with 0 recompositions,
+            // 0 modifier attach/detach churn, and 0 per-frame BlurEffect allocations.
+            val blurDpState = animateFloatAsState(
                 targetValue = when {
-                    !isSynced || reduceDynamicBlur || !lyricsBlur || browsing || isActive -> 0.dp
-                    else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
+                    !isSynced || !renderEffectBlurSupported || reduceDynamicBlur || !lyricsBlur || browsing || isActive -> 0f
+                    else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)].value
                 },
                 animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
                 label = "lyricBlur",
             )
-            val quantizedBlur by remember(blurState) {
-                derivedStateOf {
-                    val raw = blurState.value.value
-                    if (raw <= 0.05f) 0.dp else ((raw * 2f).roundToInt() / 2f).dp
-                }
-            }
             val lineAlphaState = animateFloatAsState(
                 targetValue = when {
                     !isSynced -> 0.95f
@@ -2262,7 +2434,6 @@ internal fun LyricsPanel(
                 ) {
                 Box(
                     modifier = Modifier
-                        .then(if (quantizedBlur > 0.dp) Modifier.blur(quantizedBlur, BlurredEdgeTreatment.Unbounded) else Modifier)
                         .clip(RoundedCornerShape(10.dp))
                         // A gap is nothing to pick, so it only ever seeks — and
                         // not even that while a pick is open, where a stray tap
@@ -2281,6 +2452,7 @@ internal fun LyricsPanel(
                             scaleY = grow
                             transformOrigin = TransformOrigin(0f, 0.5f)
                             alpha = lineAlphaState.value * swell
+                            renderEffect = blurCache.effectFor(blurDpState.value)
                         }
                         .drawBehind {
                             // Read here rather than in composition: the fill
@@ -2384,6 +2556,7 @@ internal fun LyricsPanel(
                         scaleY = s
                         transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
                         alpha = lineAlphaState.value
+                        renderEffect = blurCache.effectFor(blurDpState.value)
                         // Held back gently against the critically-damped list
                         // scroll using the exact same spring progress curve, so
                         // trailing lines glide monotonically upward without an
@@ -2404,7 +2577,6 @@ internal fun LyricsPanel(
                             }
                         }
                     }
-                    .then(if (quantizedBlur > 0.dp) Modifier.blur(quantizedBlur, BlurredEdgeTreatment.Unbounded) else Modifier)
                     .clip(RoundedCornerShape(10.dp))
                     // The chosen lines are marked on the row itself rather
                     // than with a mark beside it: a lane down the side would
