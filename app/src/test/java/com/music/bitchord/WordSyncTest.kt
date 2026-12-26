@@ -664,4 +664,17 @@ class WordSyncTest {
         // The settle hands over without a step: past the rise, the lift is the fall.
         assertEquals(line.wordFall(1, 3_400), line.wordLift(1, 3_400), 0.001f)
     }
+
+    @Test
+    fun `word lift rises buoyantly at word onset and settles cleanly`() {
+        val line = LyricLine(
+            timeMs = 1_000,
+            text = "glow",
+            words = listOf(LyricWord(1_000, 2_000, "glow")),
+        )
+        val early = line.wordLift(0, 1_200)
+        assertTrue("expected buoyant early lift > 0.7, got $early", early > 0.7f)
+        assertEquals(line.wordFall(0, 2_200), line.wordLift(0, 2_200), 0.001f)
+        assertEquals(0f, line.wordLift(0, 2_700), 0.001f)
+    }
 }

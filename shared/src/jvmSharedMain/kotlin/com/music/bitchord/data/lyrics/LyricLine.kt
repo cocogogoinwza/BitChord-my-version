@@ -244,10 +244,10 @@ data class LyricLine(
      */
     fun wordLift(index: Int, positionMs: Long): Float {
         val word = words.getOrNull(index) ?: return 0f
-        val riseMs = (word.endMs - word.startMs).toFloat().coerceIn(RISE_MIN_MS, RISE_MS)
+        val riseMs = (word.endMs - word.startMs).toFloat().coerceIn(RISE_MIN_MS, RISE_UP_MAX_MS)
         val rising = ((positionMs - word.startMs) / riseMs).coerceIn(0f, 1f)
         val falling = (1f - (positionMs - word.endMs) / RISE_MS).coerceIn(0f, 1f)
-        return liftHeight(word) * smooth(minOf(rising, falling))
+        return liftHeight(word) * minOf(riseEase(rising), smooth(falling))
     }
 
     /**
@@ -505,11 +505,14 @@ class CharGrowth {
     var bloom: Float = 0f
 }
 
-/** How long a word takes to rise, and to settle back down once it is past. */
+/** How long a word takes to settle back down once it is past. */
 private const val RISE_MS = 700f
 
+/** Upper bound on a word's upward lift so held words rise promptly instead of lagging behind the sweep. */
+private const val RISE_UP_MAX_MS = 420f
+
 /** The quickest a word ever rises: a 90 ms syllable snapping up reads as a twitch. */
-private const val RISE_MIN_MS = 250f
+private const val RISE_MIN_MS = 220f
 
 /**
  * How far up a word goes, as a share of the full lift, from how long it is held.
@@ -531,6 +534,9 @@ private const val LIFT_FLOOR = 0.25f
 
 /** Ease in and out of the ends, so the lift has no corners on it. */
 private fun smooth(fraction: Float) = fraction * fraction * (3f - 2f * fraction)
+
+/** Quadratic ease-out so words rise buoyantly as the sweep hits them. */
+private fun riseEase(fraction: Float) = 1f - (1f - fraction) * (1f - fraction)
 
 /**
  * Whether this word is held long enough, and is short enough, to be animated a

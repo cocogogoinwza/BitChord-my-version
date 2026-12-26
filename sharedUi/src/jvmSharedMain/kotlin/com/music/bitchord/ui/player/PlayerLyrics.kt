@@ -323,23 +323,40 @@ private const val SUB_LYRIC_OPEN_MS = 460
 private const val SUB_LYRIC_CLOSE_MS = 260
 
 /**
- * How far the sweep's leading edge fades out instead of ending on a cut.
- *
- * A hard boundary is legible as a boundary: the eye reads a bar travelling
- * across the words rather than the words themselves lighting up as they are
- * sung. Feathering it over roughly a character and a half is what turns the
- * cut back into a wavefront.
+ * How wide the sweep's soft wavefront spans, scaled to the font size so the
+ * transition stays proportional across the main panel (34sp), backing vocals
+ * (23sp), and the one-line strip.
  */
-private val WIPE_FEATHER = 30.dp
+private const val WIPE_FEATHER_EM = 2.0f
+
+/** Share of the feather band sitting ahead of and behind the active sweep edge. */
+private const val WIPE_FEATHER_LEAD_FRACTION = 0.70f
+private const val WIPE_FEATHER_TRAIL_FRACTION = 1f - WIPE_FEATHER_LEAD_FRACTION
+
+/** Ramp distance at row edges so the feather enters and exits smoothly without snapping. */
+private const val WIPE_EDGE_RAMP_EM = 0.70f
+
+/**
+ * Static cosine-eased alpha stops for the sweep wavefront to eliminate Mach
+ * banding across wide gradients without allocating per frame.
+ */
+private val SWEEP_FEATHER_STOPS: Array<Pair<Float, Color>> = arrayOf(
+    0.00f to Color.White,
+    0.16f to Color.White.copy(alpha = 0.94f),
+    0.34f to Color.White.copy(alpha = 0.76f),
+    0.50f to Color.White.copy(alpha = 0.50f),
+    0.66f to Color.White.copy(alpha = 0.24f),
+    0.84f to Color.White.copy(alpha = 0.06f),
+    1.00f to Color.Transparent,
+)
 
 /**
  * How far the word being sung lifts off the line.
  *
- * Two pixels, and it has to be about two: enough that the eye catches the
- * words moving under the sweep, little enough that nothing appears to come
- * loose from the line it belongs to.
+ * Three dp gives sung words a lively, buoyant lift under the sweep while
+ * staying safely inside [GLOW_ROOM] even with [GROW_HEADROOM] (`9dp < 10dp`).
  */
-private val WORD_RISE = 2.dp
+private val WORD_RISE = 3.dp
 
 /**
  * How much further up a row is opened when it holds a word being animated
@@ -457,18 +474,18 @@ private const val SCROLL_LEAD_MAX_MS = 500L
  * start together.
  */
 private val LYRIC_EASING = CubicBezierEasing(0.41f, 0f, 0.12f, 0.99f)
-private const val LYRIC_SCROLL_STIFFNESS = 100f
+private const val LYRIC_SCROLL_STIFFNESS = 130f
 private val LYRIC_SCROLL_SPRING = spring<Float>(
     dampingRatio = Spring.DampingRatioNoBouncy,
     stiffness = LYRIC_SCROLL_STIFFNESS,
 )
-private const val LYRIC_SCROLL_SETTLE_MS = 800
+private const val LYRIC_SCROLL_SETTLE_MS = 700
 private val LYRIC_SCROLL_OMEGA_PER_MS = kotlin.math.sqrt(LYRIC_SCROLL_STIFFNESS) / 1000f
 private const val LYRIC_SETTLE_MS = 400
 
 /**
  * Exact normalized progress of the critically-damped [LYRIC_SCROLL_SPRING]
- * (`dampingRatio = 1.0`, `stiffness = 100f`): starts at zero velocity and
+ * (`dampingRatio = 1.0`, `stiffness = 130f`): starts at zero velocity and
  * glides smoothly toward 1 with no overshoot. Using the same curve for row
  * stagger keeps trailing lines monotonically rising without an initial jerk.
  */
@@ -486,7 +503,7 @@ private fun lyricSpringProgress(elapsedMs: Float): Float {
  * spacing opens gently as the panel leaves and closes as it arrives.
  */
 private const val STAGGER_STEPS = 3
-private const val STAGGER_STEP_MS = 28f
+private const val STAGGER_STEP_MS = 24f
 private const val STAGGER_STRENGTH = 0.50f
 private val MAX_STAGGER_DELTA = 64.dp
 
@@ -1373,11 +1390,12 @@ private fun horizontalAt(
  * time. [spans] are the line's timed pieces, [LyricLine.sweepSpans]; empty, the
  * cut goes letter by letter.
  *
- * The boundary itself is then feathered over the [WIPE_FEATHER] ahead of it
- * rather than left as the cut, which needs the caller to give this an offscreen layer to erase
- * into — see [SweptLyricLine]. Only the line actually being sung carries one;
- * everywhere else the boundary is at one end of the text or the other and
- * there is nothing to soften.
+ * The boundary itself is then feathered across a font-proportional wavefront
+ * ([WIPE_FEATHER_EM]) with cosine-eased stops ([SWEEP_FEATHER_STOPS]) rather
+ * than left as the cut, which needs the caller to give this an offscreen layer
+ * to erase into — see [SweptLyricLine]. Only the line actually being sung
+ * carries one; everywhere else the boundary is at one end of the text or the
+ * other and there is nothing to soften.
  */
 private fun ContentDrawScope.sweepTo(
     layout: TextLayoutResult,
@@ -1397,10 +1415,15 @@ private fun ContentDrawScope.sweepTo(
     // sits under an English lead and both get different text-analysis results.
     val offset = layout.getLineStart(0).coerceIn(0, (layout.layoutInput.text.length - 1).coerceAtLeast(0))
     val rtl = layout.getParagraphDirection(offset) == androidx.compose.ui.text.style.ResolvedTextDirection.Rtl
+    val dir = if (rtl) -1f else 1f
+    val em = layout.layoutInput.style.fontSize.toPx()
+    val bandW = WIPE_FEATHER_EM * em
+    val leadPx = bandW * WIPE_FEATHER_LEAD_FRACTION
+    val trailPx = bandW * WIPE_FEATHER_TRAIL_FRACTION
+    val edgeRampPx = WIPE_EDGE_RAMP_EM * em
 
     for (visualLine in 0 until layout.lineCount) {
         val lineStart = layout.getLineStart(visualLine)
-        val lineEndVisible = layout.getLineEnd(visualLine, visibleEnd = true)
         val lineEndAll = layout.getLineEnd(visualLine, visibleEnd = false)
 
         // Lines whose character-range start is past the sweep boundary have
@@ -1426,30 +1449,28 @@ private fun ContentDrawScope.sweepTo(
         // occupy [x(k), lineRight], with x(k) clamped inside [lineLeft, lineRight].
         val safeCharPos = charPos.coerceIn(lineLeft, lineRight)
 
-        // The feather runs *ahead* of the boundary, into what is still to be
-        // sung: lit solid up to now, fading out over the next [WIPE_FEATHER].
-        // Trailing behind it instead, the letter being sung right now was the
-        // dimmest part of the lit copy, and the line ran out of time with a
-        // faded tail still on it and then snapped to full — which read as the
-        // highlight being late. Ahead of it, the fade runs off the end of the
-        // text as the last letter is reached, and the line finishes already
-        // whole.
-        //
-        // Grown in over the first [WIPE_FEATHER] of each row rather than
-        // opened at full width, or the first letter of every row would pop in
-        // half-lit the frame the sweep reached it.
-        val featherPx = if (feather && cut) {
-            minOf(
-                WIPE_FEATHER.toPx(),
-                if (rtl) lineRight - safeCharPos else safeCharPos - lineLeft,
-            )
+        // Constant-width wavefront spanning [trailPx] behind and [leadPx] ahead
+        // of [safeCharPos], smoothly ramped at row edges so the first letter
+        // never pops in half-lit and the last letter finishes already solid
+        // white with no wrap snap or narrow razor edge on short words.
+        val applyFeather = feather && cut && bandW >= 0.5f
+        val gradientStartX: Float
+        val gradientEndX: Float
+        val lead: Float
+        if (applyFeather) {
+            val lineWidth = (lineRight - lineLeft).coerceAtLeast(0f)
+            val rampPx = minOf(edgeRampPx, lineWidth * 0.5f).coerceAtLeast(1f)
+            val distFromStart = if (rtl) lineRight - safeCharPos else safeCharPos - lineLeft
+            val distToEnd = if (rtl) safeCharPos - lineLeft else lineRight - safeCharPos
+            val enter = (distFromStart / rampPx).coerceIn(0f, 1f)
+            val exit = (distToEnd / rampPx).coerceIn(0f, 1f)
+            gradientStartX = safeCharPos + dir * (-trailPx * exit - leadPx * (1f - enter))
+            gradientEndX = gradientStartX + dir * bandW
+            lead = gradientEndX.coerceIn(lineLeft, lineRight)
         } else {
-            0f
-        }
-        val lead = if (rtl) {
-            (safeCharPos - featherPx).coerceAtLeast(lineLeft)
-        } else {
-            (safeCharPos + featherPx).coerceAtMost(lineRight)
+            gradientStartX = safeCharPos
+            gradientEndX = safeCharPos
+            lead = safeCharPos
         }
 
         // For RTL lines the sweep fills right-to-left: clip from the line's
@@ -1477,22 +1498,19 @@ private fun ContentDrawScope.sweepTo(
 
         // Only the visual line holding the boundary has an edge to soften; a
         // line revealed to its end runs into the wrap, which is not an edge.
-        if (featherPx < 0.5f) continue
+        if (!applyFeather) continue
 
         // Scoped to this line's band so the mask cannot reach the lines above
         // and below it: DstIn erases whatever the source does not cover, and
         // outside the clip there is no source at all, so they are left alone.
-        // Within it the brush clamps — opaque up to the boundary, gone past
-        // the feather. The gradient keeps its full width even where the clip
-        // is cut short by the end of the row, so the last letters keep fading
-        // up instead of being cut off.
+        // Within it the brush clamps — opaque up to gradientStartX, softly
+        // cosine-eased across bandW, gone past gradientEndX.
         clipRect(top = top, bottom = bottom) {
             drawRect(
                 brush = Brush.horizontalGradient(
-                    0f to Color.White,
-                    1f to Color.Transparent,
-                    startX = safeCharPos,
-                    endX = if (rtl) safeCharPos - featherPx else safeCharPos + featherPx,
+                    *SWEEP_FEATHER_STOPS,
+                    startX = gradientStartX,
+                    endX = gradientEndX,
                 ),
                 blendMode = BlendMode.DstIn,
             )
