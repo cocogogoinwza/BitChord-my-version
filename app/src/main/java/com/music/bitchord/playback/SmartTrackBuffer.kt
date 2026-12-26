@@ -2254,9 +2254,16 @@ object SmartTrackBuffer {
          * what it was before this feature existed.
          */
         private val enabled: () -> Boolean = { true },
+        /**
+         * Whether newly opened HTTP(S) segments may be registered under
+         * [mediaIdProvider]. Paused while a crossfade standby player is loading
+         * the next track through the same factory so incoming segments are not
+         * misfiled under the outgoing track.
+         */
+        private val segmentCachingAllowed: () -> Boolean = { true },
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            HandoverDataSource(upstream, mediaIdProvider, renditionKeyProvider, enabled)
+            HandoverDataSource(upstream, mediaIdProvider, renditionKeyProvider, enabled, segmentCachingAllowed)
     }
 
     /** Whether any copy (whole track or segment) is filed under [playbackUri]. */
@@ -2292,6 +2299,7 @@ object SmartTrackBuffer {
         private val mediaIdProvider: () -> String?,
         private val renditionKeyProvider: () -> String?,
         private val enabled: () -> Boolean,
+        private val segmentCachingAllowed: () -> Boolean,
     ) : DataSource {
         private val listeners = java.util.concurrent.CopyOnWriteArrayList<TransferListener>()
         private var openedSpec: DataSpec? = null
@@ -2373,7 +2381,8 @@ object SmartTrackBuffer {
             // cached independently of this DataSource's lifetime. Media3 closes
             // its DataSource after every initialization/media chunk and reuses
             // it for the next chunk, so close() below must never cancel this.
-            if ((scheme == "https" || scheme == "http") &&
+            if (segmentCachingAllowed() &&
+                (scheme == "https" || scheme == "http") &&
                 isMediaSegmentUrl(playbackUri) &&
                 shouldCacheSegment(mediaId, renditionKey, playbackUri)
             ) {

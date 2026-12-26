@@ -1586,7 +1586,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
          * rounding, tight enough that a different edit of the same song — where a
          * borrowed beat grid would be useless — is rejected.
          */
-        const val RENDITION_DURATION_TOLERANCE = 1.0
+        const val RENDITION_DURATION_TOLERANCE = 3.0
 
         /**
          * Stand-in bitrate for a rendition whose real length isn't recorded yet,

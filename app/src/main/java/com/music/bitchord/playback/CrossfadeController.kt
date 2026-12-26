@@ -496,6 +496,15 @@ class CrossfadeController(
      */
     private var seekTarget: Pair<String, Double>? = null
 
+    /** The (outgoingId -> incomingId) pair that recently failed arming, to prevent tight retry loops. */
+    private var failedArmPair: Pair<String, String>? = null
+    private var failedArmAttempts = 0
+    private var failedArmCooldownUntil = 0L
+
+    /** The standby player currently watched by [standbyErrorListener], if any. */
+    private var standbyListeningTo: ExoPlayer? = null
+    private var standbyRecoveryAttempted = false
+
     // ---- Phase lock (Advanced Automix) --------------------------------------
 
     /** When the speed nudge in flight ends, from [SystemClock.elapsedRealtime]; 0 when none is. */
@@ -691,6 +700,7 @@ class CrossfadeController(
             // crossfade should survive. Nothing this class does registers here
             // any more: the handoff is a role swap, not a seek.
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                clearArmFailure()
                 bail()
                 val id = newPosition.mediaItem?.mediaId
                 seekTarget = id?.let { it to newPosition.positionMs / 1000.0 }
@@ -718,35 +728,7 @@ class CrossfadeController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            android.util.Log.e("BitChordCrossfade", "standby error: ${error.errorCodeName} cause=${error.cause}", error)
-            val into = listeningTo ?: incoming ?: standby()
-            val item = into?.currentMediaItem
-            val uri = item?.localConfiguration?.uri
-            val isManifestError =
-                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-                error.cause?.javaClass?.simpleName?.contains("ManifestSourceRequired") == true ||
-                error.cause?.message?.contains("manifest source", ignoreCase = true) == true
-            val mimeCheck = item?.let { StreamContainer.manifestServing(it.mediaId) }
-            android.util.Log.d("BitChordCrossfade", "standby check: isManifest=$isManifestError mediaId=${item?.mediaId} existingMime=${item?.localConfiguration?.mimeType} detectedMime=$mimeCheck uri=$uri")
-            if (isManifestError && into != null && item != null && uri != null && item.localConfiguration?.mimeType == null) {
-                val mime = StreamContainer.manifestServing(item.mediaId)
-                            ?: if (uri.toString().startsWith("bitchord://watch")) "application/dash+xml" else null
-                            ?: if (uri.toString().startsWith("bitchord://watch")) "application/dash+xml" else null
-                if (mime != null) {
-                    val reopenedUri = StreamContainer.markedForManifestReopen(uri.toString(), mime)
-                    if (reopenedUri != uri.toString()) {
-                        val idx = into.currentMediaItemIndex
-                        val declared = item.buildUpon()
-                            .setUri(reopenedUri)
-                            .setMimeType(mime)
-                            .build()
-                        android.util.Log.d("BitChordCrossfade", "reopening standby ${item.mediaId} as $mime")
-                        into.replaceMediaItem(idx, declared)
-                        into.prepare()
-                        return
-                    }
-                }
-            }
+            Log.w(TAG, "active player error during $phase: ${error.errorCodeName} cause=${error.cause}")
             bail()
         }
 
@@ -771,6 +753,129 @@ class CrossfadeController(
             if (phase == Phase.ARMING) bail()
             held.play()
         }
+    }
+
+    /**
+     * Watches the standby player while a transition is armed or fading so
+     * prepare/manifest failures are logged, recovered once when the container
+     * type was misguessed, and bailed immediately instead of leaving the
+     * controller waiting on a dead `STATE_IDLE` standby.
+     */
+    private val standbyErrorListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            val into = incoming ?: standbyListeningTo ?: return
+            val item = into.currentMediaItem
+            val uriStr = item?.localConfiguration?.uri?.toString()
+            val existingMime = item?.localConfiguration?.mimeType
+            val servedMime = item?.let {
+                StreamContainer.manifestServing(it.mediaId)
+                    ?: StreamChoice.of(it.mediaId)?.url?.let(StreamContainer::manifestMimeOf)
+            }
+            Log.e(
+                TAG,
+                "standby error: ${error.errorCodeName} cause=${error.cause} " +
+                    "mediaId=${item?.mediaId} existingMime=$existingMime detectedMime=$servedMime uri=$uriStr",
+                error,
+            )
+            if (!standbyRecoveryAttempted && phase == Phase.ARMING && item != null && uriStr != null) {
+                val isManifestRequired =
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                        error.cause?.javaClass?.simpleName?.contains("ManifestSourceRequired") == true ||
+                        error.cause?.message?.contains("manifest source", ignoreCase = true) == true
+                val isManifestParseError =
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+
+                // Opened as progressive, but server actually returned a manifest (DASH/HLS).
+                if (isManifestRequired && existingMime == null && servedMime != null) {
+                    val reopenedUri = StreamContainer.markedForManifestReopen(uriStr, servedMime)
+                    if (reopenedUri != uriStr) {
+                        standbyRecoveryAttempted = true
+                        val idx = into.currentMediaItemIndex
+                        val declared = item.buildUpon()
+                            .setUri(reopenedUri)
+                            .setMimeType(servedMime)
+                            .build()
+                        Log.d(TAG, "reopening standby ${item.mediaId} as $servedMime")
+                        into.replaceMediaItem(idx, declared)
+                        into.seekTo(idx, incomingCueTimeMs)
+                        into.prepare()
+                        return
+                    }
+                }
+
+                // Opened with a forced manifest MIME, but the resolved stream is progressive or another manifest kind.
+                if (isManifestParseError && existingMime != null && servedMime != existingMime) {
+                    standbyRecoveryAttempted = true
+                    val idx = into.currentMediaItemIndex
+                    val cleanUri = StreamContainer.withoutManifestReopenMarker(uriStr)
+                    val targetUri = if (servedMime != null) {
+                        StreamContainer.markedForManifestReopen(cleanUri, servedMime)
+                    } else {
+                        cleanUri
+                    }
+                    val recovered = item.buildUpon()
+                        .setUri(targetUri)
+                        .setMimeType(servedMime)
+                        .build()
+                    Log.d(TAG, "reopening standby ${item.mediaId} from $existingMime to ${servedMime ?: "progressive"}")
+                    into.replaceMediaItem(idx, recovered)
+                    into.seekTo(idx, incomingCueTimeMs)
+                    into.prepare()
+                    return
+                }
+            }
+            recordArmFailure(unrecoverable = true)
+            bail()
+        }
+    }
+
+    private fun attachStandbyListener(target: ExoPlayer) {
+        if (standbyListeningTo === target) return
+        detachStandbyListener()
+        target.addListener(standbyErrorListener)
+        standbyListeningTo = target
+    }
+
+    private fun detachStandbyListener() {
+        standbyListeningTo?.removeListener(standbyErrorListener)
+        standbyListeningTo = null
+        standbyRecoveryAttempted = false
+    }
+
+    private fun clearArmFailure() {
+        failedArmPair = null
+        failedArmAttempts = 0
+        failedArmCooldownUntil = 0L
+    }
+
+    private fun recordArmFailure(unrecoverable: Boolean) {
+        val out = outgoing ?: return
+        val outId = out.currentMediaItem?.mediaId ?: return
+        val nextIdx = out.nextMediaItemIndex
+        val nextId = if (nextIdx in 0 until out.mediaItemCount) out.getMediaItemAt(nextIdx).mediaId else return
+        val pair = outId to nextId
+        if (failedArmPair != pair) {
+            failedArmPair = pair
+            failedArmAttempts = 0
+        }
+        failedArmAttempts = if (unrecoverable) MAX_ARM_RETRIES + 1 else failedArmAttempts + 1
+        failedArmCooldownUntil = SystemClock.elapsedRealtime() + ARM_RETRY_COOLDOWN_MS
+        Log.d(
+            TAG,
+            "arm failure recorded for $outId->$nextId " +
+                "(attempts=$failedArmAttempts/${MAX_ARM_RETRIES + 1}, unrecoverable=$unrecoverable)",
+        )
+    }
+
+    private fun armBlockedFor(currentId: String, nextId: String): Boolean {
+        val pair = currentId to nextId
+        if (failedArmPair != pair) {
+            if (failedArmPair != null) clearArmFailure()
+            return false
+        }
+        if (failedArmAttempts > MAX_ARM_RETRIES) return true
+        return SystemClock.elapsedRealtime() < failedArmCooldownUntil
     }
 
     /**
@@ -837,6 +942,8 @@ class CrossfadeController(
 
     fun release() {
         clearAutoMixVisual()
+        detachStandbyListener()
+        clearArmFailure()
         tickerJob?.cancel()
         tickerJob = null
         endEase(clickless = false)
@@ -1093,6 +1200,11 @@ class CrossfadeController(
         // is due rather than started then.
         if (remaining > fade + ARM_LEAD_MS) return
 
+        val nextIdx = player.nextMediaItemIndex
+        val currentId = player.currentMediaItem?.mediaId
+        val nextId = if (nextIdx in 0 until player.mediaItemCount) player.getMediaItemAt(nextIdx).mediaId else null
+        if (currentId != null && nextId != null && armBlockedFor(currentId, nextId)) return
+
         begin(fade, endMs = duration, smart = false)
     }
 
@@ -1269,6 +1381,7 @@ class CrossfadeController(
         val beatMs = (plan.beatSeconds * 1000).roundToLong()
         val rampMs = if (beatMs > 0L) rampStepsFor(plan.outgoingPlaybackRate) * beatMs else 0L
         if (remaining > ARM_LEAD_MS + rampMs) return
+        if (armBlockedFor(currentItem.mediaId, nextItem.mediaId)) return
 
         begin(
             fade,
@@ -1523,6 +1636,8 @@ class CrossfadeController(
         val afterId = if (after in 0 until out.mediaItemCount) out.getMediaItemAt(after).mediaId else null
         onArmIncoming(inItem, afterId)
         // Buffers without sounding. Started for real in [startFade].
+        standbyRecoveryAttempted = false
+        attachStandbyListener(into)
         into.playWhenReady = false
         into.prepare()
         if (smart && plan != null) {
@@ -1671,11 +1786,25 @@ class CrossfadeController(
         val expired = SystemClock.elapsedRealtime() > armDeadline
         val ready = into.playbackState == Player.STATE_READY
 
+        // If the standby player fell back to IDLE after prepare(), it failed
+        // (or was stopped) and will never reach READY on its own.
+        if (into.playbackState == Player.STATE_IDLE) {
+            val err = into.playerError
+            Log.w(
+                TAG,
+                "arming bail: incoming in STATE_IDLE " +
+                    "(err=${err?.errorCodeName}, cause=${err?.cause?.message}, pos=${out.currentPosition}, fadeEnd=$fadeEndMs)",
+            )
+            recordArmFailure(unrecoverable = err != null)
+            return bail()
+        }
+
         // A standby that never got the incoming track ready has nothing to fade
         // up. Give up and let the queue move on plainly rather than fading into
         // silence.
         if (expired && !ready) {
             Log.d(TAG, "arming bail: incoming not ready (inState=${into.playbackState}, pos=${out.currentPosition}, fadeEnd=$fadeEndMs, fade=$fadeMs)")
+            recordArmFailure(unrecoverable = false)
             return bail()
         }
 
@@ -1704,6 +1833,7 @@ class CrossfadeController(
             startFade()
         } else if (fadeEndMs > 0L && out.currentPosition >= fadeStartMs + 2_000L) {
             Log.d(TAG, "arming bail: incoming still not ready 2s past fade start (inState=${into.playbackState}, pos=${out.currentPosition}, fadeEnd=$fadeEndMs, fade=$fadeMs)")
+            recordArmFailure(unrecoverable = false)
             bail()
         }
     }
@@ -1721,6 +1851,7 @@ class CrossfadeController(
     private fun startFade() {
         val out = outgoing ?: return bail()
         val into = incoming ?: return bail()
+        clearArmFailure()
 
         into.volume = 0f
         // A style that brings the incoming song in partway through the blend
@@ -1807,6 +1938,7 @@ class CrossfadeController(
             val progress = maxOf(blendProgress(out.currentPosition.toDouble(), elapsed, axisMs), endProgress).coerceIn(0f, 1f)
             (progress * axisMs / 1000.0) to (axisMs / 1000.0)
         } else null
+        detachStandbyListener()
         onHandoff(out, into)
         val swap = visualAudioSeconds ?: endOfItemSample?.first
         val end = visualEndSeconds ?: endOfItemSample?.second
@@ -2633,6 +2765,7 @@ class CrossfadeController(
 
     private fun finish() {
         clearAutoMixVisual()
+        detachStandbyListener()
         val wasTransitioning = phase != Phase.IDLE
         if (phase != Phase.IDLE) {
             Log.d(TAG, "finish from $phase")
@@ -3253,6 +3386,12 @@ class CrossfadeController(
          * a missed crossfade rather than a broken one.
          */
         const val ARM_TIMEOUT_MS = 40_000L
+
+        /** Cooldown before retrying arming for the same track pair after a bail. */
+        const val ARM_RETRY_COOLDOWN_MS = 10_000L
+
+        /** Maximum arming retries for one track pair before falling back to gapless playback. */
+        const val MAX_ARM_RETRIES = 1
 
         /**
          * The echo's first repeat against the dry level, and what each repeat

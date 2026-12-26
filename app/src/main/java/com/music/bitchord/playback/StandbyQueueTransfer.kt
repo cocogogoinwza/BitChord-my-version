@@ -24,7 +24,12 @@ import androidx.media3.exoplayer.ExoPlayer
 internal object StandbyQueueTransfer {
 
     /** True when [into] already contains exactly the same ordered queue as [out]. */
-    fun canReuse(out: Player, into: Player): Boolean {
+    fun canReuse(
+        out: Player,
+        into: Player,
+        declaredIndex: Int = -1,
+        declaredItem: MediaItem? = null,
+    ): Boolean {
         val count = out.mediaItemCount
         if (count == 0 || count != into.mediaItemCount) return false
         for (i in 0 until count) {
@@ -34,6 +39,7 @@ internal object StandbyQueueTransfer {
             if (a.mediaId != b.mediaId) return false
             if (a.queueEntryId != b.queueEntryId) return false
             if (a.queueTier != b.queueTier) return false
+            if (i == declaredIndex && declaredItem != null && b == declaredItem) continue
             // Same ids is not the same item: the active queue replaces rows in
             // place (a direct-YouTube switch, a stream fallback, a version
             // change) keeping mediaId and entry id. The retired standby still
@@ -52,8 +58,10 @@ internal object StandbyQueueTransfer {
         if (nextIndex !in 0 until out.mediaItemCount) return false
         val rawNext = out.getMediaItemAt(nextIndex)
         val rawUri = rawNext.localConfiguration?.uri?.toString()
+        val chosen = StreamChoice.of(rawNext.mediaId)
         val nextMime = StreamContainer.manifestServing(rawNext.mediaId)
-            ?: if (rawUri?.startsWith("bitchord://watch") == true) "application/dash+xml" else null
+            ?: chosen?.url?.let(StreamContainer::manifestMimeOf)
+            ?: if (chosen == null && rawUri?.startsWith("bitchord://watch") == true) "application/dash+xml" else null
         val declaredNext = if (nextMime != null && rawNext.localConfiguration?.mimeType == null) {
             val uri = rawNext.localConfiguration?.uri?.toString()
             val reopened = if (uri != null) StreamContainer.markedForManifestReopen(uri, nextMime) else null
@@ -64,16 +72,17 @@ internal object StandbyQueueTransfer {
         } else {
             null
         }
-        if (canReuse(out, into)) {
-            if (declaredNext != null && into.getMediaItemAt(nextIndex).localConfiguration?.mimeType == null) {
-                into.replaceMediaItem(nextIndex, declaredNext)
+        val expectedNext = declaredNext ?: rawNext
+        if (canReuse(out, into, nextIndex, expectedNext)) {
+            if (into.getMediaItemAt(nextIndex) != expectedNext) {
+                into.replaceMediaItem(nextIndex, expectedNext)
             }
             into.seekTo(nextIndex, cueMs)
             return true
         }
         val items = ArrayList<MediaItem>(out.mediaItemCount)
         for (i in 0 until out.mediaItemCount) {
-            items.add(if (i == nextIndex && declaredNext != null) declaredNext else out.getMediaItemAt(i))
+            items.add(if (i == nextIndex) expectedNext else out.getMediaItemAt(i))
         }
         into.setMediaItems(items, nextIndex, cueMs)
         return false

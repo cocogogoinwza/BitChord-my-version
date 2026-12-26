@@ -2306,6 +2306,7 @@ class PlaybackService : MediaLibraryService() {
             mediaIdProvider = { smartBufferFor },
             renditionKeyProvider = { smartBufferUri },
             enabled = { AppSettings.smartTrackBuffering.value },
+            segmentCachingAllowed = { crossfade?.isTransitioning() != true },
         )
         mediaSourceFactory = DefaultMediaSourceFactory(
             MusicOnlyPlayback.holdingFactory(AudioCache.playbackFactory(playbackDataSourceFactory)),

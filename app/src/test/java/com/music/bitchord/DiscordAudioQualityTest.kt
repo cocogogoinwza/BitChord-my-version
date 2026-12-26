@@ -2,6 +2,7 @@ package com.music.bitchord
 
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.discord.discordAudioQualityLine
+import com.music.bitchord.data.discord.discordLargeText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -52,6 +53,10 @@ class DiscordAudioQualityTest {
         assertEquals(
             "◗◖ Dolby Atmos · E-AC-3 JOC · 768 kbps · 48 kHz · 6 ch",
             discordAudioQualityLine(stats),
+        )
+        assertEquals(
+            "Lover · ◗◖ Dolby Atmos",
+            discordLargeText(stats, albumName = "Lover", showFullAudioQuality = false),
         )
     }
 

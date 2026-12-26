@@ -45,6 +45,18 @@ class StreamContainerTest {
     }
 
     @Test
+    fun `withoutManifestReopenMarker removes only the reopen parameter`() {
+        assertEquals(
+            "bitchord://watch?v=iQnRCdtECl8&n=Wait#part",
+            StreamContainer.withoutManifestReopenMarker("bitchord://watch?v=iQnRCdtECl8&manifest_reopen=dash&n=Wait#part"),
+        )
+        assertEquals(
+            "bitchord://watch#part",
+            StreamContainer.withoutManifestReopenMarker("bitchord://watch?manifest_reopen=hls#part"),
+        )
+    }
+
+    @Test
     fun `non-manifest mime does not force a source rebuild`() {
         val original = "bitchord://watch?v=iQnRCdtECl8"
 

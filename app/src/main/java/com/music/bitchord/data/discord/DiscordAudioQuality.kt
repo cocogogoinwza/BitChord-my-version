@@ -48,7 +48,7 @@ fun discordAudioQualityLine(stats: NerdStats.Snapshot?): String? {
 fun discordAudioQualityTag(stats: NerdStats.Snapshot?): String? {
     stats ?: return null
     return when {
-        stats.isDolbyAtmos -> "Dolby Atmos"
+        stats.isDolbyAtmos -> "◗◖ Dolby Atmos"
         stats.isHiRes -> "Hi-Res Lossless"
         stats.isLossless -> "Lossless"
         else -> NerdStats.codecLabel(stats.mimeType)
@@ -62,7 +62,7 @@ fun discordAudioQualityTag(stats: NerdStats.Snapshot?): String? {
  *   details (tier, codec, bitrate, bit depth, sample rate, channels) without
  *   the album name.
  * - When [showFullAudioQuality] is `false`, shows the album name paired with
- *   the short quality/codec tag (e.g. `Album · Dolby Atmos`, `Album · Opus`).
+ *   the short quality/codec tag (e.g. `Album · ◗◖ Dolby Atmos`, `Album · Opus`).
  */
 fun discordLargeText(
     stats: NerdStats.Snapshot?,

@@ -172,6 +172,23 @@ object StreamContainer {
             parameter == "$REOPEN_PARAMETER=dash" || parameter == "$REOPEN_PARAMETER=hls"
         }
 
+    internal fun withoutManifestReopenMarker(uri: String): String {
+        val fragmentAt = uri.indexOf('#')
+        val base = if (fragmentAt >= 0) uri.substring(0, fragmentAt) else uri
+        val fragment = if (fragmentAt >= 0) uri.substring(fragmentAt) else ""
+        val queryAt = base.indexOf('?')
+        if (queryAt < 0) return uri
+        val prefix = base.substring(0, queryAt)
+        val kept = base.substring(queryAt + 1)
+            .split('&')
+            .filter { it.isNotEmpty() && !it.startsWith("$REOPEN_PARAMETER=") }
+        return if (kept.isEmpty()) {
+            "$prefix$fragment"
+        } else {
+            "$prefix?${kept.joinToString("&")}$fragment"
+        }
+    }
+
     private const val REOPEN_PARAMETER = "manifest_reopen"
     private const val MAX_REMEMBERED = 64
 }

@@ -71,4 +71,20 @@ class StandbyQueueTransferTest {
         val standby = listOf(withUri("a", "e1", "https://example.test/old"), item("b", "e2"))
         assertFalse(StandbyQueueTransfer.canReuse(player(active), player(standby)))
     }
+
+    @Test
+    fun manifestDeclaredNextItemCanBeReused() {
+        val first = item("a", "e1")
+        val raw = QueueShuffle.withQueueMetadata(
+            MediaItem.Builder().setMediaId("b").setUri("bitchord://watch?v=b").build(),
+            newEntryId = "e2",
+        )
+        val declared = raw.buildUpon()
+            .setUri("bitchord://watch?v=b&manifest_reopen=dash")
+            .setMimeType("application/dash+xml")
+            .build()
+        val active = listOf(first, raw)
+        val standby = listOf(first, declared)
+        assertTrue(StandbyQueueTransfer.canReuse(player(active), player(standby), declaredIndex = 1, declaredItem = declared))
+    }
 }

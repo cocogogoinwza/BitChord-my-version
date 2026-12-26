@@ -1208,7 +1208,9 @@ object AudioCache {
 
             override fun open(dataSpec: DataSpec): Long {
                 val scheme = dataSpec.uri.scheme
-                activeDs = if (scheme == "file" || scheme == "content") {
+                activeDs = if (scheme == "file" || scheme == "content" ||
+                    StreamContainer.hasManifestReopenMarker(dataSpec.uri.toString())
+                ) {
                     upstreamDs
                 } else {
                     settleDirectEntry(dataSpec.uri)
