@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -456,31 +457,43 @@ private const val SCROLL_LEAD_MAX_MS = 500L
  * start together.
  */
 private val LYRIC_EASING = CubicBezierEasing(0.41f, 0f, 0.12f, 0.99f)
-private val LYRIC_SCROLL_SPRING = spring<Float>(dampingRatio = 0.90f, stiffness = 240f)
-private val LYRIC_STAGGER_EASING = CubicBezierEasing(0.20f, 0.85f, 0.25f, 1f)
+private const val LYRIC_SCROLL_STIFFNESS = 100f
+private val LYRIC_SCROLL_SPRING = spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = LYRIC_SCROLL_STIFFNESS,
+)
+private const val LYRIC_SCROLL_SETTLE_MS = 800
+private val LYRIC_SCROLL_OMEGA_PER_MS = kotlin.math.sqrt(LYRIC_SCROLL_STIFFNESS) / 1000f
 private const val LYRIC_SETTLE_MS = 400
+
+/**
+ * Exact normalized progress of the critically-damped [LYRIC_SCROLL_SPRING]
+ * (`dampingRatio = 1.0`, `stiffness = 100f`): starts at zero velocity and
+ * glides smoothly toward 1 with no overshoot. Using the same curve for row
+ * stagger keeps trailing lines monotonically rising without an initial jerk.
+ */
+private fun lyricSpringProgress(elapsedMs: Float): Float {
+    if (elapsedMs <= 0f) return 0f
+    val wt = elapsedMs * LYRIC_SCROLL_OMEGA_PER_MS
+    return 1f - (1f + wt) * kotlin.math.exp(-wt)
+}
 
 /**
  * How the rows fan out as the panel moves between lines.
  *
  * They do not travel as a block. Each row after the one being scrolled to sets
  * off slightly later than the row before it, up to a few rows back, so the
- * spacing opens as the panel leaves and closes as it arrives. A block of text
- * sliding rigidly is a list being scrolled; the same lines arriving one behind
- * another is the panel handing over.
- *
- * Deliberately under half of what the renderer this came from uses. Its lines
- * carry the whole scroll themselves, so a long delay only means arriving late;
- * here the list has already moved underneath them, and the same delay reads as
- * the rows being dragged rather than following.
+ * spacing opens gently as the panel leaves and closes as it arrives.
  */
 private const val STAGGER_STEPS = 3
-private const val STAGGER_FRACTION = 0.06f
+private const val STAGGER_STEP_MS = 28f
+private const val STAGGER_STRENGTH = 0.50f
+private val MAX_STAGGER_DELTA = 64.dp
 
-/** One handover: how far the panel is going, and how long it is taking. */
+/** One handover: how far the panel is going, and how long it takes to settle. */
 private class ScrollRun(val id: Int, val delta: Float, val durationMs: Int) {
     /** The last row to arrive does so this long after the panel sets off. */
-    val spanMs: Float get() = durationMs * (1f + STAGGER_FRACTION * STAGGER_STEPS)
+    val spanMs: Float get() = durationMs + STAGGER_STEP_MS * STAGGER_STEPS
 }
 
 /**
@@ -2037,9 +2050,8 @@ internal fun LyricsPanel(
                 // critically-damped spring that launches immediately without
                 // ease-in lag and settles smoothly on consecutive handovers.
                 visible != null -> {
-                    val span = scrollLead(lines, clock.longValue).toInt()
                     val distance = (visible.offset - focusOffset(visible.size)).toFloat()
-                    run = ScrollRun(run.id + 1, distance, span)
+                    run = ScrollRun(run.id + 1, distance, LYRIC_SCROLL_SETTLE_MS)
                     listState.animateScrollBy(
                         value = distance,
                         animationSpec = LYRIC_SCROLL_SPRING,
@@ -2309,8 +2321,7 @@ internal fun LyricsPanel(
                 // Rows behind the one being scrolled to are the ones that
                 // fan out; the ones it is moving away from arrive together.
                 val behind = if (run.delta >= 0f) index - focusLine else focusLine - index
-                val staggerDelay = behind.coerceIn(0, STAGGER_STEPS) *
-                    STAGGER_FRACTION * run.durationMs
+                val staggerDelay = behind.coerceIn(0, STAGGER_STEPS) * STAGGER_STEP_MS
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
                 val scaleState = animateFloatAsState(
@@ -2355,23 +2366,24 @@ internal fun LyricsPanel(
                         scaleY = s
                         transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
                         alpha = lineAlphaState.value
-                        // Held back against the list's own movement: the list
-                        // has already taken this row part of the way, so giving
-                        // back what it has not earned yet is what leaves it
-                        // trailing. Matched ease-out curve launches right with
-                        // the spring scroll and settles smoothly to zero.
+                        // Held back gently against the critically-damped list
+                        // scroll using the exact same spring progress curve, so
+                        // trailing lines glide monotonically upward without an
+                        // initial downward snap or stretched rubber-band feel.
                         translationY = if (staggerDelay <= 0f) {
                             0f
                         } else {
                             val elapsed = since.floatValue
-                            run.delta * (
-                                LYRIC_STAGGER_EASING.transform(
-                                    (elapsed / run.durationMs).coerceIn(0f, 1f),
-                                ) - LYRIC_STAGGER_EASING.transform(
-                                    ((elapsed - staggerDelay) / run.durationMs)
-                                        .coerceIn(0f, 1f),
-                                )
-                                )
+                            if (elapsed >= run.spanMs) {
+                                0f
+                            } else {
+                                val maxStaggerPx = MAX_STAGGER_DELTA.toPx()
+                                val cappedDelta = run.delta.coerceIn(-maxStaggerPx, maxStaggerPx)
+                                cappedDelta * STAGGER_STRENGTH * (
+                                    lyricSpringProgress(elapsed) -
+                                        lyricSpringProgress(elapsed - staggerDelay)
+                                    )
+                            }
                         }
                     }
                     .then(if (quantizedBlur > 0.dp) Modifier.blur(quantizedBlur, BlurredEdgeTreatment.Unbounded) else Modifier)
