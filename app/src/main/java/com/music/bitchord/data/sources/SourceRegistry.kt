@@ -21,6 +21,8 @@ import com.music.bitchord.data.sources.addon.AddonUrlCodec
 import com.music.bitchord.data.sources.addon.DetectedFormat
 import com.music.bitchord.data.sources.addon.SourceFormats
 import com.music.bitchord.data.settings.AudioQuality
+import com.music.bitchord.playback.DirectSourceGate
+import com.music.bitchord.playback.StreamChoice
 import com.music.bitchord.playback.audio.LosslessOutput
 import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -474,6 +476,10 @@ object SourceRegistry {
         val reordered = moved + missed
         if (reordered.map { it.id } == addons.map { it.id }) return
         publish(reordered + configs.value.filterNot { it.kind.isUserAdded })
+        // Drop pinned stream choices for tracks not currently playing/open so
+        // upcoming plays resolve under the new addon priority order instead of
+        // reusing a lower-ranked addon pinned before the reorder.
+        StreamChoice.forgetWhere(DirectSourceGate.activeIds()) { true }
     }
 
     private fun publish(next: List<SourceConfig>, persist: Boolean = true) {

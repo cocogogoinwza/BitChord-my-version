@@ -113,6 +113,12 @@ object DirectSourceGate {
 
     private fun Open.admits(mediaId: String) = mediaId in playing || mediaId == next
 
+    /** Media IDs currently playing or already admitted as next, so reordering preserves live streams. */
+    fun activeIds(): Set<String> {
+        val now = open.value
+        return if (now.next != null) now.playing + now.next else now.playing
+    }
+
     /**
      * Blocks a resolve for [mediaId] until it is playing or next inside the
      * window. Returns at once when the gate is off, the track is already

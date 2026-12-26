@@ -1313,7 +1313,7 @@ class SourcesTest {
         val quick = FakeSource("JioSaavn", answerAfterMs = 5, format = StreamFormat("mp4", kbps = 320))
         val elapsed = measureTimeMillis {
             val (source, stream) = SourceResolver.bestAcross(
-                listOf(slow, quick), raceTarget(), StreamRequest.Lossless,
+                listOf(slow, quick), raceTarget(), StreamRequest.Lossless, strictOrder = false,
             )!!
             assertEquals("JioSaavn", source.displayName)
             assertEquals(320, stream.format.kbps)
@@ -1334,7 +1334,7 @@ class SourcesTest {
     fun `abandons the sources still running once it has an answer`() = runBlocking {
         val slow = FakeSource("Ricky's Addon", answerAfterMs = 2_000, format = StreamFormat("flac"))
         val quick = FakeSource("JioSaavn", answerAfterMs = 5, format = StreamFormat("mp4", kbps = 320))
-        SourceResolver.bestAcross(listOf(slow, quick), raceTarget(), StreamRequest.Lossless)
+        SourceResolver.bestAcross(listOf(slow, quick), raceTarget(), StreamRequest.Lossless, strictOrder = false)
         assertTrue("the slow source was left running", slow.cancelled)
     }
 
@@ -1348,7 +1348,7 @@ class SourcesTest {
         val worse = FakeSource("Ricky's Addon", answerAfterMs = 5, format = StreamFormat("mp3", kbps = 128))
         val better = FakeSource("JioSaavn", answerAfterMs = 5, format = StreamFormat("mp4", kbps = 320))
         val (source, stream) = SourceResolver.bestAcross(
-            listOf(worse, better), raceTarget(), StreamRequest.Lossless,
+            listOf(worse, better), raceTarget(), StreamRequest.Lossless, strictOrder = false,
         )!!
         assertEquals("JioSaavn", source.displayName)
         assertEquals(320, stream.format.kbps)
@@ -1376,6 +1376,88 @@ class SourcesTest {
         val a = FakeSource("Ricky's Addon", answerAfterMs = 5, format = null)
         val b = FakeSource("JioSaavn", answerAfterMs = 10, format = null)
         assertNull(SourceResolver.bestAcross(listOf(a, b), raceTarget(), StreamRequest.Lossless))
+    }
+
+    // ---- Strict sequential source priority ---------------------------------
+
+    @Test
+    fun `strict order waits for first source and never asks second when first succeeds`() = runBlocking {
+        val first = FakeSource("My Personal Tidal", answerAfterMs = 120, format = StreamFormat("flac", bitDepth = 16, sampleRateHz = 44_100))
+        val second = FakeSource("Telegram Music Addon", answerAfterMs = 5, format = StreamFormat("eac3-joc"))
+        val (source, stream) = SourceResolver.bestAcross(
+            listOf(first, second), raceTarget(), StreamRequest.Lossless,
+        )!!
+        assertEquals("My Personal Tidal", source.displayName)
+        assertEquals("flac", stream.format.codec)
+        assertTrue(first.asked)
+        assertFalse("lower-ranked fallback addon should not be queried when #1 succeeded", second.asked)
+    }
+
+    @Test
+    fun `strict order does not let higher quality tag on second source beat first`() = runBlocking {
+        val first = FakeSource("My Personal Tidal", answerAfterMs = 10, format = StreamFormat("flac", bitDepth = 16, sampleRateHz = 44_100))
+        val second = FakeSource("Telegram Music Addon", answerAfterMs = 5, format = StreamFormat("eac3-joc"))
+        val (source, _) = SourceResolver.bestAcross(
+            listOf(first, second),
+            raceTarget(),
+            StreamRequest.Lossless,
+            waitForAll = true,
+        )!!
+        assertEquals("My Personal Tidal", source.displayName)
+        assertFalse(second.asked)
+    }
+
+    @Test
+    fun `strict order falls back to second source when first hits per-source timeout`() = runBlocking {
+        val hungFirst = FakeSource("My Personal Tidal", answerAfterMs = 5_000, format = StreamFormat("flac"))
+        val fallback = FakeSource("Telegram Music Addon", answerAfterMs = 10, format = StreamFormat("flac"))
+        val elapsed = measureTimeMillis {
+            val (source, _) = SourceResolver.bestAcross(
+                listOf(hungFirst, fallback),
+                raceTarget(),
+                StreamRequest.Lossless,
+                perSourceTimeoutMs = 150,
+            )!!
+            assertEquals("Telegram Music Addon", source.displayName)
+        }
+        assertTrue("expected timeout fallback well under 2s, took ${elapsed}ms", elapsed < 2_000)
+        assertTrue(hungFirst.cancelled)
+        assertTrue(fallback.asked)
+    }
+
+    @Test
+    fun `strict order skips per-source timeout when only one source is configured`() = runBlocking {
+        val only = FakeSource("My Personal Tidal", answerAfterMs = 120, format = StreamFormat("flac"))
+        val (source, _) = SourceResolver.bestAcross(
+            listOf(only),
+            raceTarget(),
+            StreamRequest.Lossless,
+            perSourceTimeoutMs = 30,
+        )!!
+        assertEquals("My Personal Tidal", source.displayName)
+        assertFalse(only.cancelled)
+    }
+
+    @Test
+    fun `audioTrackAcross respects strict order and never asks second addon when first matches`() = runBlocking {
+        val firstSong = song(RACE_TITLE, RACE_ARTIST, "2:00").copy(videoId = "first")
+        val secondSong = song(RACE_TITLE, RACE_ARTIST, "2:00").copy(videoId = "second")
+        val first = FakeSource("My Personal Tidal", answerAfterMs = 80, format = StreamFormat("flac"), kind = SourceKind.ADDON, candidates = listOf(firstSong))
+        val second = FakeSource("Telegram Music Addon", answerAfterMs = 5, format = StreamFormat("flac"), kind = SourceKind.ADDON, candidates = listOf(secondSong))
+        assertEquals(firstSong, SourceResolver.audioTrackAcross(listOf(first, second), raceTarget()))
+        assertFalse("second addon should not be queried when #1 matched", second.asked)
+    }
+
+    @Test
+    fun `audioTrackAcross falls back to second addon when first times out`() = runBlocking {
+        val secondSong = song(RACE_TITLE, RACE_ARTIST, "2:00").copy(videoId = "second")
+        val hungFirst = FakeSource("My Personal Tidal", answerAfterMs = 5_000, format = StreamFormat("flac"), kind = SourceKind.ADDON)
+        val second = FakeSource("Telegram Music Addon", answerAfterMs = 10, format = StreamFormat("flac"), kind = SourceKind.ADDON, candidates = listOf(secondSong))
+        assertEquals(
+            secondSong,
+            SourceResolver.audioTrackAcross(listOf(hungFirst, second), raceTarget(), perSourceTimeoutMs = 120),
+        )
+        assertTrue(hungFirst.cancelled)
     }
 
     // ---- Replacing a video with an addon's audio row ------------------------
@@ -1551,6 +1633,7 @@ class SourcesTest {
                 StreamRequest.Lossless,
                 waitForAll = true,
                 timeoutMs = 300,
+                strictOrder = false,
             )!!
             assertEquals("JioSaavn", source.displayName)
         }

@@ -335,36 +335,31 @@ object SourceResolver {
     internal suspend fun audioTrackAcross(
         sources: List<MusicSource>,
         target: TrackMatcher.Target,
+        perSourceTimeoutMs: Long? = PER_SOURCE_TIMEOUT_MS,
     ): Song? = coroutineScope {
         val queries = TrackMatcher.queries(target)
         if (queries.isEmpty()) return@coroutineScope null
-        val rank = sources.withIndex().associate { (index, source) -> source to index }
         val request = requestForNow()
-        val running: MutableList<Deferred<Pair<MusicSource, Song?>>> = sources.map { source ->
-            async {
-                source to searchAudioTrack(source, queries, target, request)
-            }
-        }.toMutableList()
-        try {
-            while (running.isNotEmpty()) {
-                val first = select<Deferred<Pair<MusicSource, Song?>>> {
-                    running.forEach { candidate -> candidate.onAwait { candidate } }
+        val perSourceLimit = perSourceTimeoutMs?.takeIf { sources.size > 1 }
+        for (source in sources) {
+            val song = if (perSourceLimit == null) {
+                searchAudioTrack(source, queries, target, request)
+            } else {
+                var timedOut = true
+                withTimeoutOrNull(perSourceLimit) {
+                    searchAudioTrack(source, queries, target, request).also { timedOut = false }
+                }.also {
+                    if (timedOut) {
+                        TrackLog.w(
+                            TAG,
+                            "${source.displayName} timed out after ${perSourceLimit}ms during audio lookup; trying next source",
+                        )
+                    }
                 }
-                // Fold in anything that crossed the line while that one was
-                // awaited, so registry order still decides between answers
-                // that arrived together.
-                val ready = listOf(first) + running.filter { it !== first && it.isCompleted }
-                running.removeAll(ready.toSet())
-                val winner = ready
-                    .map { it.await() }
-                    .filter { it.second != null }
-                    .minByOrNull { rank.getValue(it.first) }
-                if (winner != null) return@coroutineScope winner.second
             }
-            null
-        } finally {
-            running.forEach { it.cancel() }
+            if (song != null) return@coroutineScope song
         }
+        null
     }
 
     private suspend fun searchAudioTrack(
@@ -790,19 +785,71 @@ object SourceResolver {
         val bitExact = if (wantsLossless) ranked.filter { it.kind.canServeLossless } else emptyList()
         val elsewhere = ranked - bitExact.toSet()
 
-        // Asked now, read at the end — and raced rather than walked, because
-        // these differ in speed by two orders of magnitude and the whole lookup
-        // is on a clock. See [bestAcross], which takes the first answer that
-        // clears the bar rather than the best of all of them: JioSaavn's four
-        // tenths of a second is what that rule is tuned for, and a module that
-        // beats it to the line with something thin is a case the floor below
-        // catches by sending the download to YouTube.
+        // Walk bit-exact sources strictly in rank order so a higher-ranked
+        // addon is always given first chance without querying lower-ranked
+        // fallback addons unnecessarily.
+        val perSourceLimit = PER_SOURCE_TIMEOUT_MS.takeIf { ranked.size > 1 }
+        var best: Pair<MusicSource, SourceStream>? = null
+        for (source in bitExact) {
+            val budgetLeft = until?.let { remainingMs(it) }
+            if (budgetLeft != null && budgetLeft <= 0L) break
+            val stepLimit = when {
+                budgetLeft != null && perSourceLimit != null -> minOf(budgetLeft, perSourceLimit)
+                budgetLeft != null -> budgetLeft
+                else -> perSourceLimit
+            }
+            val lookup: suspend () -> SourceStream? = {
+                matchAndStream(
+                    source,
+                    target,
+                    // The request the guard above already narrowed, rather than a
+                    // second statement of it that could drift from the first.
+                    request,
+                    waitForAll = true,
+                    strictLength = strictLength,
+                )?.let { keep(it) }
+            }
+            val stream = if (stepLimit == null) {
+                lookup()
+            } else {
+                var timedOut = true
+                withTimeoutOrNull(stepLimit) {
+                    lookup().also { timedOut = false }
+                }.also {
+                    if (timedOut) {
+                        TrackLog.w(TAG, "${source.displayName} ran out of download lookup time (${stepLimit}ms)")
+                    }
+                }
+            } ?: continue
+            // Dolby Atmos is not bit-exact PCM, but it is the native premium
+            // rendition that playback already prefers. Keep it on the same
+            // first-class download path instead of throwing it away and
+            // falling back to YouTube solely because it has no bitrate tag.
+            if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
+                TrackLog.d(
+                    TAG,
+                    "download: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
+                )
+                return@coroutineScope stream
+            }
+            TrackLog.d(
+                TAG,
+                "${source.displayName} offered ${stream.format.summary} to download; not lossless or Dolby",
+            )
+            if (best == null || (!beatsYouTubeAac(best.second.format) && beatsYouTubeAac(stream.format))) {
+                best = source to stream
+            }
+        }
+
+        // Only query remaining sources when bit-exact sources did not return a
+        // lossless/Dolby stream (or on the High rung where bitExact is empty).
         // On the High rung a bit-exact answer is held back rather than thrown
         // away: someone who picked High picked the ~8MB file, so any lossy copy
         // that beats YouTube's AAC still wins, but a FLAC from their own addon
         // is a better answer than YouTube's Opus when nothing lossy is on offer.
         var losslessOverBudget: Pair<MusicSource, SourceStream>? = null
-        val elsewhereBest = async {
+        val remainingBudget = until?.let { remainingMs(it) }
+        if (elsewhere.isNotEmpty() && (remainingBudget == null || remainingBudget > 0L)) {
             bestAcross(
                 elsewhere,
                 target,
@@ -814,7 +861,9 @@ object SourceResolver {
                 waitForAll = true,
                 strictLength = strictLength,
                 refine = { _, stream -> keep(stream) },
-                timeoutMs = budgetMs,
+                timeoutMs = remainingBudget,
+                strictOrder = true,
+                perSourceTimeoutMs = perSourceLimit,
             ) { source, stream ->
                 val ok = wantsLossless || stream.format.isLossless != true
                 if (!ok) {
@@ -826,74 +875,11 @@ object SourceResolver {
                     if (losslessOverBudget == null) losslessOverBudget = source to stream
                 }
                 ok
-            }
-        }
-
-        // Every bit-exact source asked at once, then read in rank order. Walked
-        // one at a time, a slow first addon spent the whole budget and the
-        // second was never asked; raced like [bestAcross], a quicker FLAC from
-        // a lower-ranked addon would beat the one the user put first.
-        val bitExactRuns = bitExact.map { source ->
-            source to async {
-                matchAndStream(
-                    source,
-                    target,
-                    // The request the guard above already narrowed, rather than a
-                    // second statement of it that could drift from the first.
-                    request,
-                    waitForAll = true,
-                    strictLength = strictLength,
-                )?.let { keep(it) }
-            }
-        }
-
-        // The best lossy copy seen so far and who offered it — carried together
-        // so the log line at the end can say where the file came from, which is
-        // the only record of it there will be once it is on disk.
-        var best: Pair<MusicSource, SourceStream>? = null
-        try {
-            for ((source, run) in bitExactRuns) {
-                val stream = when {
-                    run.isCompleted || until == null -> run.await()
-                    else -> withTimeoutOrNull(remainingMs(until)) { run.await() }.also {
-                        if (it == null && !run.isCompleted) {
-                            TrackLog.w(TAG, "${source.displayName} ran out of download lookup time")
-                        }
-                    }
-                } ?: continue
-                // Dolby Atmos is not bit-exact PCM, but it is the native premium
-                // rendition that playback already prefers.  Keep it on the same
-                // first-class download path instead of throwing it away and
-                // falling back to YouTube solely because it has no bitrate tag.
-                if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
-                    TrackLog.d(
-                        TAG,
-                        "download: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
-                    )
-                    // Nothing is waiting on it any more, and leaving it running
-                    // would hold this whole call open on a source whose answer has
-                    // just been beaten by the requested premium rendition.
-                    elsewhereBest.cancel()
-                    return@coroutineScope stream
+            }?.let { (source, stream) ->
+                if (best == null || (!beatsYouTubeAac(best.second.format) && beatsYouTubeAac(stream.format))) {
+                    best = source to stream
                 }
-                TrackLog.d(
-                    TAG,
-                    "${source.displayName} offered ${stream.format.summary} to download; not lossless or Dolby",
-                )
-                if (isBetter(stream.format, best?.second?.format)) best = source to stream
             }
-        } finally {
-            // [coroutineScope] does not return while a child runs, so one that
-            // ran out of time would otherwise hold the download past its budget.
-            bitExactRuns.forEach { (_, run) -> run.cancel() }
-        }
-
-        // Nothing bit-exact anywhere — or nothing was being looked for.
-        // Whatever is left competes on rendition alone, wherever it came from.
-        // Only a strictly better copy displaces one already held: every source
-        // in the bit-exact walk is ranked above every source in this race.
-        elsewhereBest.await()?.let { (source, stream) ->
-            if (isBetter(stream.format, best?.second?.format)) best = source to stream
         }
         val lossy = best?.takeIf { beatsYouTubeAac(it.second.format) }
         if (lossy == null) {
@@ -1104,9 +1090,56 @@ object SourceResolver {
         checkFileLength: Boolean = false,
         refine: suspend (MusicSource, SourceStream) -> SourceStream? = { _, stream -> stream },
         timeoutMs: Long? = null,
+        strictOrder: Boolean = true,
+        perSourceTimeoutMs: Long? = PER_SOURCE_TIMEOUT_MS,
         accept: (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? = coroutineScope {
         val until = timeoutMs?.let { System.nanoTime() + it * 1_000_000 }
+        if (strictOrder) {
+            val perSourceLimit = perSourceTimeoutMs?.takeIf { sources.size > 1 }
+            for (source in sources) {
+                val budgetLeft = until?.let { remainingMs(it) }
+                if (budgetLeft != null && budgetLeft <= 0L) break
+                val stepLimit = when {
+                    budgetLeft != null && perSourceLimit != null -> minOf(budgetLeft, perSourceLimit)
+                    budgetLeft != null -> budgetLeft
+                    else -> perSourceLimit
+                }
+                val lookup: suspend () -> SourceStream? = {
+                    matchAndStream(
+                        source,
+                        target,
+                        request,
+                        waitForAll,
+                        strictLength,
+                        requireSharedArtist,
+                        driftSec,
+                        lengthLater,
+                        checkFileLength,
+                    )?.let { refine(source, it) }
+                }
+                val stream = if (stepLimit == null) {
+                    lookup()
+                } else {
+                    var timedOut = true
+                    withTimeoutOrNull(stepLimit) {
+                        lookup().also { timedOut = false }
+                    }.also {
+                        if (timedOut) {
+                            TrackLog.w(
+                                TAG,
+                                "${source.displayName} timed out after ${stepLimit}ms; trying next source",
+                            )
+                        }
+                    }
+                }
+                if (stream != null && accept(source, stream)) {
+                    return@coroutineScope source to stream
+                }
+            }
+            return@coroutineScope null
+        }
+
         val rank = sources.withIndex().associate { (index, source) -> source to index }
         val running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>> = sources
             .map { source ->
@@ -1636,4 +1669,13 @@ object SourceResolver {
      * much smaller would start firing on differences no one can hear.
      */
     private const val UPGRADE_MIN_GAIN_KBPS = 96
+
+    /**
+     * Per-source time budget when walking multiple sources strictly in rank
+     * order. Long enough for an ordinary search + stream round trip on a
+     * healthy addon, short enough that a hung higher-ranked source yields to
+     * the next source inside DirectSourceGate's 45s playback wait. Not applied
+     * when only a single source is queried.
+     */
+    internal const val PER_SOURCE_TIMEOUT_MS = 20_000L
 }

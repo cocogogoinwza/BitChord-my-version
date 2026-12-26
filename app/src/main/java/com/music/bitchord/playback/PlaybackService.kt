@@ -1889,6 +1889,13 @@ class PlaybackService : MediaLibraryService() {
                     if (lost.isNotEmpty()) onCeilingLowered(ceiling, lost)
                 }
         }
+        scope.launch {
+            SourceRegistry.configs
+                .map { list -> list.filter { it.kind.isUserAdded }.map { it.id } }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { onAddonOrderChanged() }
+        }
 
         val streamResolver = ResolvingDataSource.Resolver { dataSpec ->
             // Which track everything below is for, said once, because none of
@@ -8073,6 +8080,36 @@ class PlaybackService : MediaLibraryService() {
         AudioCache.dropForeignEntries(keep, keepAnalysis = true)
         prefetchAround(exoPlayer)
         lookForBetterCopy(exoPlayer)
+    }
+
+    /**
+     * Releases unplayed pinned stream choices and prefetched partial addon
+     * entries when the user reorders addons in the Sources screen, while
+     * sparing the currently playing / already-buffered tracks so live cache
+     * entries are never mixed across sources.
+     */
+    private fun onAddonOrderChanged() {
+        val exoPlayer = player ?: return
+        val keep = buildSet {
+            exoPlayer.currentMediaItem?.mediaId?.let(::add)
+            spare?.currentMediaItem?.mediaId?.let(::add)
+            val duration = exoPlayer.duration
+            val next = exoPlayer.nextMediaItemIndex
+            if (duration != C.TIME_UNSET && next != C.INDEX_UNSET &&
+                exoPlayer.totalBufferedDuration >= duration - exoPlayer.currentPosition
+            ) {
+                add(exoPlayer.getMediaItemAt(next).mediaId)
+            }
+        }
+        TrackLog.d(
+            "BitChord",
+            "addon priority order changed; clearing unplayed stream choices except for ${keep.joinToString()}",
+        )
+        cancelStaleUpgradeJob()
+        cancelPrefetch()
+        StreamChoice.forgetWhere(keep) { true }
+        AudioCache.dropForeignEntries(keep, keepAnalysis = true)
+        prefetchAround(exoPlayer)
     }
 
     /**

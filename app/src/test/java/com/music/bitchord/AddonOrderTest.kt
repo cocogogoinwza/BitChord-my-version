@@ -101,6 +101,28 @@ class AddonOrderTest {
         assertEquals(listOf("only"), addonLabels())
     }
 
+    @Test
+    fun `reordering addons clears unplayed StreamChoice cache while keeping active tracks`() {
+        val addons = seed("tidal", "telegram")
+        val stream = com.music.bitchord.data.sources.SourceStream(
+            url = "https://telegram.example/track.flac",
+            format = com.music.bitchord.data.sources.StreamFormat(codec = "flac"),
+            sourceConfigId = addons[1].id,
+        )
+        com.music.bitchord.playback.DirectSourceGate.onPlaying(setOf("playing-track"))
+        com.music.bitchord.playback.StreamChoice.remember("playing-track", stream, substituted = true)
+        com.music.bitchord.playback.StreamChoice.remember("queued-track", stream, substituted = true)
+        try {
+            SourceRegistry.reorderAddons(listOf(addons[1].id, addons[0].id))
+            assertNotNull(com.music.bitchord.playback.StreamChoice.of("playing-track"))
+            assertNull(com.music.bitchord.playback.StreamChoice.of("queued-track"))
+        } finally {
+            com.music.bitchord.playback.DirectSourceGate.onPlaying(emptySet())
+            com.music.bitchord.playback.StreamChoice.forget("playing-track")
+            com.music.bitchord.playback.StreamChoice.forget("queued-track")
+        }
+    }
+
     // ── Duplicates ────────────────────────────────────────────────────────
 
     /**
