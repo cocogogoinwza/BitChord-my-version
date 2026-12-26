@@ -270,9 +270,13 @@ data class LyricLine(
      * regularly holds a note past the lead's last word. Measured without it, a
      * break would be found in the middle of a line that is still going.
      */
+    /** When the lead vocal itself finishes, excluding any trailing [background] echo. */
+    val leadEndMs: Long
+        get() = words.lastOrNull()?.endMs ?: sungUntilMs ?: timeMs
+
     val endMs: Long
         get() {
-            val lead = words.lastOrNull()?.endMs ?: sungUntilMs ?: timeMs
+            val lead = leadEndMs
             return maxOf(lead, background?.endMs ?: lead)
         }
 
@@ -292,11 +296,11 @@ data class LyricLine(
                 .coerceIn(0f, 1f) * text.length
         }
         if (words.isEmpty()) return if (positionMs >= timeMs) text.length.toFloat() else 0f
-        var offset = 0
-        words.forEachIndexed { index, word ->
-            // Where this word sits in [text]. Built by walking rather than
-            // searching, so a word repeated in the line still lines up.
-            val start = text.indexOf(word.text, offset).takeIf { it >= 0 } ?: offset
+        val spans = wordSpans
+        for (index in words.indices) {
+            val word = words[index]
+            val span = spans[index]
+            val start = span.first
             val end = start + word.text.length
             if (positionMs < word.startMs) return start.toFloat()
             if (positionMs < word.endMs) return start + word.charsSungAt(positionMs)
@@ -305,12 +309,11 @@ data class LyricLine(
             // on the word's last letter.
             val next = words.getOrNull(index + 1)
             if (next != null && positionMs < next.startMs) {
-                val gapStart = text.indexOf(next.text, end).takeIf { it >= 0 } ?: end
+                val gapStart = spans[index + 1].first
                 val pause = (next.startMs - word.endMs).coerceAtLeast(1L)
                 val through = (positionMs - word.endMs).toFloat() / pause
                 return end + through * (gapStart - end)
             }
-            offset = end
         }
         return text.length.toFloat()
     }

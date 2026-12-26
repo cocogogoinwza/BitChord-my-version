@@ -386,7 +386,10 @@ object LyricsRepository {
         for ((url, isAtmosFile) in candidates) {
             val rawTtml = runCatching { get(url) }.getOrNull() ?: continue
             if (rawTtml.isBlank()) continue
-            val parsed = TtmlLyrics.parse(rawTtml, applySpatialOffset = isDolbyAtmos && isAtmosFile)
+            val parsed = TtmlLyrics.parse(
+                rawTtml,
+                applySpatialOffset = isDolbyAtmos && (isAtmosFile || TtmlLyrics.hasSpatialOffset(rawTtml)),
+            )
             if (parsed.isNotEmpty()) return parsed
         }
         return null

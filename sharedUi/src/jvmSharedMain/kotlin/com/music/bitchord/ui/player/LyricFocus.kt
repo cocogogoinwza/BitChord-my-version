@@ -13,3 +13,22 @@ internal fun activeLyricRows(lines: List<LyricLine>, positionMs: Long): List<Int
             line.timeMs <= positionMs && positionMs < line.endMs)
     }
 }
+
+/**
+ * Scroll anchor for [LyricsPanel]: the earliest unfinished *lead* vocal.
+ * Unlike [activeLyricRows], a lingering background echo (`x-bg`) keeps its row
+ * lit without holding the list back once the next lead line has started.
+ */
+internal fun leadScrollAnchorRow(lines: List<LyricLine>, positionMs: Long): Int {
+    val latest = lines.indexOfLast { it.timeMs <= positionMs }
+    if (latest < 0) return -1
+    for (index in 0..latest) {
+        val line = lines[index]
+        if (index == latest || (!line.isGap && line.hasKnownEnd &&
+            line.timeMs <= positionMs && positionMs < line.leadEndMs)
+        ) {
+            return index
+        }
+    }
+    return latest
+}

@@ -67,7 +67,7 @@ private val DrawerShape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
 private val ControlShape = RoundedCornerShape(16.dp)
 private val ScrimColor = Color.Black.copy(alpha = 0.5f)
 private val DrawerMaxWidth = 640.dp
-private const val StepMs = 100
+private const val StepMs = 25
 private const val DismissDragFraction = 0.25f
 
 /** A player drawer for shifting all synced lyrics against the playback clock. */
@@ -276,6 +276,6 @@ private fun fractionToOffset(fraction: Float): Int {
 
 private fun formatOffset(offsetMs: Int): String = String.format(
     Locale.getDefault(),
-    "%+.1f s",
+    if (offsetMs % 50 != 0) "%+.3f s" else "%+.2f s",
     offsetMs / 1_000f,
 )

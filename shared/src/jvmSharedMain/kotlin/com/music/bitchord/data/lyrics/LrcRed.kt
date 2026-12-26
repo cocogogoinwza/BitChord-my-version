@@ -99,7 +99,7 @@ import kotlin.math.abs
         get: suspend (String) -> String?,
     ): DocumentResult? {
         val raw = get(url) ?: return null
-        val hasSpatial = raw.contains("spatialOffset", ignoreCase = true)
+        val hasSpatial = TtmlLyrics.hasSpatialOffset(raw)
         val lines = TtmlLyrics.parse(raw, applySpatialOffset = isDolbyAtmos && hasSpatial)
             .takeIf { it.isNotEmpty() } ?: return null
         return DocumentResult(lines, hasSpatial)

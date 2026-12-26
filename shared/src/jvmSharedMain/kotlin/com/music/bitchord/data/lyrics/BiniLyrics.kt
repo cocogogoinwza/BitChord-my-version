@@ -25,7 +25,7 @@ object BiniLyrics {
     )
 
     private fun String.hasSpatialOffset(): Boolean =
-        contains("spatialOffset", ignoreCase = true)
+        TtmlLyrics.hasSpatialOffset(this) || contains("spatialOffset", ignoreCase = true)
 
     private suspend fun fetchTtmlCached(
         url: String,

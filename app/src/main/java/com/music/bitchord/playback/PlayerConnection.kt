@@ -492,7 +492,8 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             val playing = player.isPlaying
             val index = player.currentMediaItemIndex
             val (queueRepeat, queuePending) = queuePresentation(index)
-            position.report(player.currentPosition.coerceAtLeast(0L), isPlaying = playing)
+            val live = StableSessionPlayer.running?.currentPosition ?: player.currentPosition
+            position.report(live.coerceAtLeast(0L), isPlaying = playing)
             state = state.copy(
                 song = item?.toSong(),
                 isPlaying = playing,
@@ -603,7 +604,7 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             position.report(live.coerceAtLeast(0L), isPlaying = controller.isPlaying)
             val duration = controller.duration.coerceAtLeast(0L)
             if (duration != state.durationMs) state = state.copy(durationMs = duration)
-            delay(500)
+            delay(100)
         }
     }
     return state

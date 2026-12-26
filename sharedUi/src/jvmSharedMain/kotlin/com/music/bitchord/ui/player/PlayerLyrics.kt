@@ -13,6 +13,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -455,6 +456,8 @@ private const val SCROLL_LEAD_MAX_MS = 500L
  * start together.
  */
 private val LYRIC_EASING = CubicBezierEasing(0.41f, 0f, 0.12f, 0.99f)
+private val LYRIC_SCROLL_SPRING = spring<Float>(dampingRatio = 0.90f, stiffness = 240f)
+private val LYRIC_STAGGER_EASING = CubicBezierEasing(0.20f, 0.85f, 0.25f, 1f)
 private const val LYRIC_SETTLE_MS = 400
 
 /**
@@ -501,7 +504,7 @@ private fun scrollLead(lines: List<LyricLine>, positionMs: Long): Long {
     // every track that opens on an intro.
     if (current < 0) return SCROLL_LEAD_MIN_MS
     val next = lines.getOrNull(current + 1) ?: return SCROLL_LEAD_MIN_MS
-    val gap = next.timeMs - lines[current].endMs
+    val gap = next.timeMs - lines[current].leadEndMs
     return gap.coerceIn(SCROLL_LEAD_MIN_MS, SCROLL_LEAD_MAX_MS)
 }
 
@@ -812,11 +815,12 @@ private fun SweptLyricLine(
     line: LyricLine,
     clock: MutableLongState,
     style: TextStyle,
-    dimAlpha: Float,
+    dimAlpha: () -> Float,
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
-    glowAlpha: Float = 0f,
+    showGlow: Boolean = false,
+    glowAlpha: () -> Float = { 0f },
     glowRadius: Dp = GLOW_RADIUS,
     glowRoom: Dp = 0.dp,
     glowLayerOutset: Dp = 0.dp,
@@ -829,6 +833,7 @@ private fun SweptLyricLine(
     color: Color = Color.White,
 ) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
+    val hasGlowTarget = remember(line) { line.growingWords.isNotEmpty() }
 
     // Filled in and read back a letter at a time inside the draw lambdas, and
     // shared by all three copies of the line — they draw one after another on
@@ -936,17 +941,19 @@ private fun SweptLyricLine(
         Text(
             text = line.text,
             style = style,
-            color = color.copy(alpha = dimAlpha),
+            color = color,
             maxLines = maxLines,
             overflow = overflow,
             onTextLayout = { layout = it },
-            modifier = riseAgainst(room),
+            modifier = Modifier
+                .graphicsLayer { alpha = dimAlpha() }
+                .then(riseAgainst(room)),
         )
-        if (glowAlpha > 0.01f) {
+        if (showGlow && hasGlowTarget) {
             val glowAlphaLayer = if (glowLayerOutset > 0.dp) {
-                Modifier.alphaLayerWithOutset(alpha = { glowAlpha }, outset = glowLayerOutset)
+                Modifier.alphaLayerWithOutset(alpha = glowAlpha, outset = glowLayerOutset)
             } else {
-                Modifier.graphicsLayer { alpha = glowAlpha }
+                Modifier.graphicsLayer { alpha = glowAlpha() }
             }
             Text(
                 text = line.text,
@@ -1850,9 +1857,14 @@ internal fun LyricsPanel(
             if (!isSynced) emptyList() else activeLyricRows(lines, clock.longValue)
         }
     }
-    // The uppermost unfinished vocal owns the scroll anchor until its end,
-    // even as later rows begin their own independent highlight animations.
-    val scrollLine = activeRows.firstOrNull() ?: -1
+    // The earliest unfinished *lead* vocal owns the scroll anchor, so a
+    // trailing background echo (`x-bg`) keeps its row highlighted via
+    // [activeRows] without holding the list back once the next lead line begins.
+    val scrollLine by remember(lines, isSynced) {
+        derivedStateOf {
+            if (!isSynced) -1 else leadScrollAnchorRow(lines, clock.longValue)
+        }
+    }
     // Where the panel is heading, which is a beat ahead of where the singing
     // is. Movement that starts on the downbeat arrives after it — the line is
     // already being sung by the time it settles, and you read it late. Started
@@ -1866,7 +1878,7 @@ internal fun LyricsPanel(
                 -1
             } else {
                 val now = clock.longValue
-                activeLyricRows(lines, now + scrollLead(lines, now)).firstOrNull() ?: -1
+                leadScrollAnchorRow(lines, now + scrollLead(lines, now))
             }
         }
     }
@@ -2021,20 +2033,16 @@ internal fun LyricsPanel(
                     placed = true
                 }
                 // Already on screen, which is the ordinary case of handing over
-                // to the next line: its distance is known, so the move can be
-                // given the run-up's own duration and curve instead of the
-                // list's default spring.
+                // to the next line: its distance is known, so drive it with a
+                // critically-damped spring that launches immediately without
+                // ease-in lag and settles smoothly on consecutive handovers.
                 visible != null -> {
                     val span = scrollLead(lines, clock.longValue).toInt()
                     val distance = (visible.offset - focusOffset(visible.size)).toFloat()
                     run = ScrollRun(run.id + 1, distance, span)
-                    // The same curve the rows catch up on. Two different
-                    // curves and a row with no delay at all still trails the
-                    // list it is sitting in, which is most of the way to
-                    // looking like the panel cannot keep up with itself.
                     listState.animateScrollBy(
                         value = distance,
-                        animationSpec = tween(durationMillis = span, easing = LYRIC_EASING),
+                        animationSpec = LYRIC_SCROLL_SPRING,
                     )
                 }
                 // Somewhere off screen — after a seek, or a long instrumental
@@ -2050,7 +2058,7 @@ internal fun LyricsPanel(
                             ?.let {
                                 listState.animateScrollBy(
                                     value = (it.offset - focusOffset(it.size)).toFloat(),
-                                    animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
+                                    animationSpec = LYRIC_SCROLL_SPRING,
                                 )
                             }
                     }
@@ -2106,7 +2114,7 @@ internal fun LyricsPanel(
         ),
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
-        itemsIndexed(lines) { index, line ->
+        itemsIndexed(lines, key = { index, item -> "$index:${item.timeMs}" }) { index, line ->
             if (!isSynced && isGeniusSectionHeader(line.text)) {
                 val sectionTitle = line.text.removePrefix("[").removeSuffix("]").trim()
                 Column(
@@ -2154,7 +2162,11 @@ internal fun LyricsPanel(
             // the same floor rather than fading to nothing.
             val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
             val step = distance.coerceAtMost(falloff.lastIndex)
-            val blur by animateDpAsState(
+            // Quantize blur in 0.5dp steps so RenderEffect.createBlurEffect is
+            // not re-allocated 60-120 times per second across every visible row
+            // during line handovers; alpha & scale still animate every frame in
+            // graphicsLayer without recomposition.
+            val blurState = animateDpAsState(
                 targetValue = when {
                     !isSynced || reduceDynamicBlur || !lyricsBlur || browsing || isActive -> 0.dp
                     else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
@@ -2162,7 +2174,13 @@ internal fun LyricsPanel(
                 animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
                 label = "lyricBlur",
             )
-            val lineAlpha by animateFloatAsState(
+            val quantizedBlur by remember(blurState) {
+                derivedStateOf {
+                    val raw = blurState.value.value
+                    if (raw <= 0.05f) 0.dp else ((raw * 2f).roundToInt() / 2f).dp
+                }
+            }
+            val lineAlphaState = animateFloatAsState(
                 targetValue = when {
                     !isSynced -> 0.95f
                     isActive -> 1f
@@ -2214,7 +2232,7 @@ internal fun LyricsPanel(
                 ) {
                 Box(
                     modifier = Modifier
-                        .blur(blur, BlurredEdgeTreatment.Unbounded)
+                        .then(if (quantizedBlur > 0.dp) Modifier.blur(quantizedBlur, BlurredEdgeTreatment.Unbounded) else Modifier)
                         .clip(RoundedCornerShape(10.dp))
                         // A gap is nothing to pick, so it only ever seeks — and
                         // not even that while a pick is open, where a stray tap
@@ -2232,7 +2250,7 @@ internal fun LyricsPanel(
                             scaleX = grow
                             scaleY = grow
                             transformOrigin = TransformOrigin(0f, 0.5f)
-                            alpha = lineAlpha * swell
+                            alpha = lineAlphaState.value * swell
                         }
                         .drawBehind {
                             // Read here rather than in composition: the fill
@@ -2295,7 +2313,7 @@ internal fun LyricsPanel(
                     STAGGER_FRACTION * run.durationMs
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
-                val scale by animateFloatAsState(
+                val scaleState = animateFloatAsState(
                     targetValue = when {
                         pressed -> PRESSED_SCALE
                         isActive -> 1f
@@ -2307,14 +2325,18 @@ internal fun LyricsPanel(
                     ),
                     label = "lyricScale",
                 )
-                // Apple's bloom on the line being sung. Fades in and out with
-                // the line rather than switching, so a handover is one line's
-                // light going down as the next one's comes up.
-                val glow by animateFloatAsState(
-                    targetValue = if (isActive && glowing) GLOW_ALPHA else 0f,
-                    animationSpec = tween(durationMillis = 420),
-                    label = "lyricGlow",
-                )
+                // Apple's bloom on the line being sung. Only animate on lines
+                // that actually hold a GrowingWord, and defer alpha reads to draw.
+                val hasGrowingWords = remember(line) { line.growingWords.isNotEmpty() }
+                val glowState = if (hasGrowingWords && glowing) {
+                    animateFloatAsState(
+                        targetValue = if (isActive) GLOW_ALPHA else 0f,
+                        animationSpec = tween(durationMillis = 420),
+                        label = "lyricGlow",
+                    )
+                } else {
+                    null
+                }
                 // No width held back for the swell any more: nothing draws past
                 // its own bounds now that the playing line tops out at 1, so the
                 // text gets the full column and wraps where the panel does.
@@ -2328,35 +2350,31 @@ internal fun LyricsPanel(
                         end = if (duet && !alignEnd) DUET_LANE else 0.dp,
                     )
                     .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
+                        val s = scaleState.value
+                        scaleX = s
+                        scaleY = s
                         transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
-                        alpha = lineAlpha
+                        alpha = lineAlphaState.value
                         // Held back against the list's own movement: the list
                         // has already taken this row part of the way, so giving
                         // back what it has not earned yet is what leaves it
-                        // trailing. One curve for both, so a row with no delay
-                        // sits exactly still against the list and the rows that
-                        // do have one are the only thing that moves.
-                        //
-                        // Rows with nothing to catch up on never read the clock
-                        // at all, so a handover only invalidates the handful of
-                        // layers that are actually fanning out.
+                        // trailing. Matched ease-out curve launches right with
+                        // the spring scroll and settles smoothly to zero.
                         translationY = if (staggerDelay <= 0f) {
                             0f
                         } else {
                             val elapsed = since.floatValue
                             run.delta * (
-                                LYRIC_EASING.transform(
+                                LYRIC_STAGGER_EASING.transform(
                                     (elapsed / run.durationMs).coerceIn(0f, 1f),
-                                ) - LYRIC_EASING.transform(
+                                ) - LYRIC_STAGGER_EASING.transform(
                                     ((elapsed - staggerDelay) / run.durationMs)
                                         .coerceIn(0f, 1f),
                                 )
                                 )
                         }
                     }
-                    .blur(blur, BlurredEdgeTreatment.Unbounded)
+                    .then(if (quantizedBlur > 0.dp) Modifier.blur(quantizedBlur, BlurredEdgeTreatment.Unbounded) else Modifier)
                     .clip(RoundedCornerShape(10.dp))
                     // The chosen lines are marked on the row itself rather
                     // than with a mark beside it: a lane down the side would
@@ -2468,7 +2486,8 @@ internal fun LyricsPanel(
                         synced = isSynced,
                         browsing = browsing,
                         picking = picking,
-                        glowAlpha = glow,
+                        showGlow = glowState != null && isActive,
+                        glowAlpha = { glowState?.value ?: 0f },
                         room = GLOW_ROOM,
                         alignEnd = alignEnd,
                         laneLocked = duet,
@@ -2485,7 +2504,8 @@ internal fun LyricsPanel(
                             sung = sung,
                             synced = isSynced,
                             browsing = browsing,
-                            glowAlpha = 0f,
+                            showGlow = false,
+                            glowAlpha = { 0f },
                             room = 0.dp,
                             alignEnd = alignEnd,
                             laneLocked = true,
@@ -2527,7 +2547,8 @@ internal fun LyricsPanel(
                                 // what is being sung *at you*; putting it on both
                                 // makes the row read as two equal lines, which is
                                 // the thing this split exists to stop.
-                                glowAlpha = 0f,
+                                showGlow = false,
+                                glowAlpha = { 0f },
                                 room = 0.dp,
                                 alignEnd = alignEnd,
                                 laneLocked = duet,
@@ -2554,7 +2575,8 @@ internal fun LyricsPanel(
                                         sung = sung,
                                         synced = isSynced,
                                         browsing = browsing,
-                                        glowAlpha = 0f,
+                                        showGlow = false,
+                                        glowAlpha = { 0f },
                                         room = 0.dp,
                                         alignEnd = alignEnd,
                                         laneLocked = duet,
@@ -2597,7 +2619,8 @@ private fun PanelVoice(
     synced: Boolean,
     browsing: Boolean,
     picking: Boolean = false,
-    glowAlpha: Float,
+    showGlow: Boolean,
+    glowAlpha: () -> Float,
     room: Dp,
     /** Whether this line is one of the right-hand voice's; see [LyricAlignment]. */
     alignEnd: Boolean,
@@ -2618,17 +2641,14 @@ private fun PanelVoice(
         val vazirmatn = Font(Res.font.vazirmatn_regular)
         remember(style, vazirmatn) { style.copy(fontFamily = FontFamily(vazirmatn)) }
     } else style
-    if (line.isWordSynced && !browsing) {
+    if (line.isWordSynced) {
         // Every word-synced line goes through the sweep, not just the playing
         // one — a line that has already been sung is fully revealed and one
         // still to come is not, which falls out of the same arithmetic.
         //
-        // Running it only on the active line meant swapping this composable
-        // for a plain Text the instant a line handed over, and the two
-        // disagreed about the brightness of the words: the tail of the line
-        // popped up to meet the rest of it in a single frame. Animating the
-        // tail instead lets a finished line close up as it dims away.
-        val tail by animateFloatAsState(
+        // Reading tailState inside SweptLyricLine's graphicsLayer keeps the
+        // tail close-up out of composition so handovers don't recompose Text.
+        val tailState = animateFloatAsState(
             targetValue = if (sung) 1f else UNSUNG_ALPHA,
             label = "lyricTail",
         )
@@ -2636,32 +2656,9 @@ private fun PanelVoice(
             line = line,
             clock = clock,
             style = lyricStyle,
-            dimAlpha = tail,
+            dimAlpha = { tailState.value },
             modifier = modifier,
-            glowAlpha = glowAlpha,
-            glowRoom = room,
-            feather = isActive,
-            rise = rise,
-            alignEnd = alignEnd,
-            laneLocked = laneLocked,
-            translationProgress = translationProgress,
-            color = Color.White,
-        )
-    } else if (line.isWordSynced) {
-        // Browsing: keep the sweep so sung lines stay fully lit and unsung
-        // ones stay dim. The active line keeps its glow and feather while
-        // browsing or picking; only the unfocused-row blur is removed there.
-        // Non-active lines get the same dim tail as when not browsing.
-        val tail by animateFloatAsState(
-            targetValue = if (sung) 1f else UNSUNG_ALPHA,
-            label = "lyricTail",
-        )
-        SweptLyricLine(
-            line = line,
-            clock = clock,
-            style = lyricStyle,
-            dimAlpha = tail,
-            modifier = modifier,
+            showGlow = showGlow,
             glowAlpha = glowAlpha,
             glowRoom = room,
             feather = isActive,
@@ -2681,7 +2678,7 @@ private fun PanelVoice(
         // [UNSUNG_ALPHA] underneath it — the two have to agree about what "not
         // yet" looks like, or changing provider changes the panel rather than
         // the words. Lyrics with no timing at all are all "now", and stay lit.
-        val lit by animateFloatAsState(
+        val litState = animateFloatAsState(
             targetValue = if (!synced || sung || isActive) 1f else UNSUNG_ALPHA,
             label = "lyricLit",
         )
@@ -2689,9 +2686,12 @@ private fun PanelVoice(
         Text(
             text = line.text,
             style = lyricStyle,
-            color = Color.White.copy(alpha = lit),
+            color = Color.White,
             onTextLayout = { layout = it },
-            modifier = modifier.lyricParticles(layout, translationProgress, room).padding(room),
+            modifier = modifier
+                .graphicsLayer { alpha = litState.value }
+                .lyricParticles(layout, translationProgress, room)
+                .padding(room),
         )
     }
 }
@@ -3099,10 +3099,11 @@ private fun CurrentLyricLine(
                         alignEnd = false,
                         laneLocked = false,
                     ),
-                    dimAlpha = UNSUNG_ALPHA_STRIP,
+                    dimAlpha = { UNSUNG_ALPHA_STRIP },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    glowAlpha = if (itemIndex == index) glow else 0f,
+                    showGlow = itemIndex == index && glow > 0.01f,
+                    glowAlpha = { if (itemIndex == index) glow else 0f },
                     glowLayerOutset = GLOW_ROOM,
                     feather = itemIndex == index,
                     rise = false,

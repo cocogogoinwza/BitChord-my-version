@@ -5,6 +5,7 @@ import org.w3c.dom.Node
 import java.io.StringReader
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.roundToLong
 import org.xml.sax.InputSource
 
 object TtmlLyrics {
@@ -27,11 +28,17 @@ object TtmlLyrics {
         RegexOption.IGNORE_CASE,
     )
 
+    fun extractSpatialOffsetRaw(ttml: String?): String? {
+        if (ttml.isNullOrBlank()) return null
+        return AUDIO_SPATIAL_ROLE_FIRST.find(ttml)?.groupValues?.getOrNull(1)?.trim()
+            ?: AUDIO_SPATIAL_OFFSET_FIRST.find(ttml)?.groupValues?.getOrNull(1)?.trim()
+            ?: LEGACY_SPATIAL_OFFSET_ATTR.find(ttml)?.groupValues?.getOrNull(1)?.trim()
+    }
+
+    fun hasSpatialOffset(ttml: String?): Boolean = extractSpatialOffsetRaw(ttml) != null
+
     private fun extractSpatialOffsetMs(ttml: String): Long {
-        val raw = AUDIO_SPATIAL_ROLE_FIRST.find(ttml)?.groupValues?.getOrNull(1)
-            ?: AUDIO_SPATIAL_OFFSET_FIRST.find(ttml)?.groupValues?.getOrNull(1)
-            ?: LEGACY_SPATIAL_OFFSET_ATTR.find(ttml)?.groupValues?.getOrNull(1)
-            ?: return 0L
+        val raw = extractSpatialOffsetRaw(ttml) ?: return 0L
         return time(raw) ?: 0L
     }
 
@@ -213,8 +220,11 @@ object TtmlLyrics {
 
     fun time(value: String?): Long? {
         val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (raw.endsWith("ms")) return raw.dropLast(2).toDoubleOrNull()?.toLong()
-        val stripped = raw.removeSuffix("s")
+        val sign = if (raw.startsWith("-")) -1L else 1L
+        val unsigned = raw.removePrefix("-").removePrefix("+").trim()
+        if (unsigned.isEmpty()) return null
+        if (unsigned.endsWith("ms")) return unsigned.dropLast(2).toDoubleOrNull()?.roundToLong()?.times(sign)
+        val stripped = unsigned.removeSuffix("s")
         val parts = stripped.split(':')
         val seconds = when (parts.size) {
             1 -> parts[0].toDoubleOrNull()
@@ -226,7 +236,7 @@ object TtmlLyrics {
             }
             else -> null
         } ?: return null
-        return (seconds * 1000).toLong()
+        return (seconds * 1000.0).roundToLong() * sign
     }
 
     private sealed interface Piece {

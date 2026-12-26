@@ -22,7 +22,8 @@ object ProviderLyrics {
 
     fun extractSpatialOffset(rawOrContent: String?): String? {
         if (rawOrContent.isNullOrBlank()) return null
-        return SPATIAL_OFFSET_REGEX.find(rawOrContent)?.groupValues?.getOrNull(1)?.trim()
+        return TtmlLyrics.extractSpatialOffsetRaw(rawOrContent)
+            ?: SPATIAL_OFFSET_REGEX.find(rawOrContent)?.groupValues?.getOrNull(1)?.trim()
     }
 
     fun parse(raw: String, isDolbyAtmos: Boolean = false): List<LyricLine>? =

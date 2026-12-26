@@ -101,4 +101,14 @@ class LrcRedTest {
         assertNotNull(line.background)
         assertEquals("(Back to let you know)", line.background!!.text)
     }
+
+    @Test
+    fun `detects and applies Apple Music audio spatial lyricOffset with exact rounding`() {
+        assertTrue(TtmlLyrics.hasSpatialOffset(blindingLights))
+        assertEquals("1.115", com.music.bitchord.data.lyrics.ProviderLyrics.extractSpatialOffset(blindingLights))
+        assertEquals(1_115L, TtmlLyrics.time("1.115"))
+        assertEquals(-312L, TtmlLyrics.time("-0.312"))
+        val atmosLine = TtmlLyrics.parse(blindingLights, applySpatialOffset = true).single { !it.isGap }
+        assertEquals(140_725L, atmosLine.timeMs)
+    }
 }

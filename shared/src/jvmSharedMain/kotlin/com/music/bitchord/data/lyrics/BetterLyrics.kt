@@ -124,9 +124,9 @@ object BetterLyrics {
             DebugLog.w(TAG, "Request failed for $url: ${err.message}")
         }.getOrNull() ?: return null
 
-        val lines = ProviderLyrics.parse(rawBody, isDolbyAtmos) ?: return null
-        val hasSpatial = rawBody.contains("spatialOffset", ignoreCase = true)
-        return QueryResult(lines, hasSpatial)
+        val detailed = ProviderLyrics.parseDetailed(rawBody, isDolbyAtmos) ?: return null
+        val hasSpatial = detailed.spatialOffset != null || rawBody.contains("spatialOffset", ignoreCase = true)
+        return QueryResult(detailed.lines, hasSpatial)
     }
 
     private data class QueryResult(
