@@ -193,8 +193,8 @@ android {
              * code, which is where the time goes. Checked on a device through the
              * `benchmark` build type below before it ships.
              */
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -283,17 +283,50 @@ val newPipeExtractorRaw: Configuration by configurations.creating {
 dependencies {
     newPipeExtractorRaw("com.github.TeamNewPipe:NewPipeExtractor:v0.26.3")
 }
-val newPipeExtractorStripped = tasks.register<org.gradle.api.tasks.bundling.Jar>(
+@CacheableTask
+abstract class StripNewPipeExtractorUtils : DefaultTask() {
+    @get:Classpath
+    abstract val inputJars: ConfigurableFileCollection
+
+    @get:OutputFile
+    abstract val outputJar: RegularFileProperty
+
+    @TaskAction
+    fun strip() {
+        val outFile = outputJar.get().asFile
+        outFile.parentFile?.mkdirs()
+        val seen = HashSet<String>()
+        java.util.zip.ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
+            inputJars.files.forEach { jarFile ->
+                java.util.zip.ZipInputStream(jarFile.inputStream().buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val name = entry.name
+                        val skip = name == "org/schabi/newpipe/extractor/utils/Utils.class" ||
+                            (name.startsWith("org/schabi/newpipe/extractor/utils/Utils\$") && name.endsWith(".class"))
+                        if (!skip && seen.add(name)) {
+                            val outEntry = java.util.zip.ZipEntry(name)
+                            outEntry.time = 0L
+                            zos.putNextEntry(outEntry)
+                            if (!entry.isDirectory) {
+                                zis.copyTo(zos)
+                            }
+                            zos.closeEntry()
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+        }
+    }
+}
+
+val newPipeExtractorStripped = tasks.register<StripNewPipeExtractorUtils>(
     "stripNewPipeExtractorUtils"
 ) {
-    archiveFileName.set("NewPipeExtractor-v0.26.3-noutils.jar")
-    destinationDirectory.set(layout.buildDirectory.dir("stripped-libs"))
-    from(provider { newPipeExtractorRaw.map { zipTree(it) } }) {
-        // The class itself, plus any nested or synthetic siblings the upstream
-        // compiler emitted alongside it, so nothing from the jar's Utils survives.
-        exclude("org/schabi/newpipe/extractor/utils/Utils.class")
-        exclude("org/schabi/newpipe/extractor/utils/Utils\$*.class")
-    }
+    inputJars.from(newPipeExtractorRaw)
+    outputJar.set(layout.buildDirectory.file("stripped-libs/NewPipeExtractor-v0.26.3-noutils.jar"))
 }
 
 dependencies {
@@ -426,7 +459,7 @@ dependencies {
     // because dropping its artifact drops them too. If the version changes,
     // re-derive this list with
     //   ./gradlew :app:dependencies --configuration prodReleaseRuntimeClasspath
-    implementation(files(newPipeExtractorStripped))
+    implementation(files(newPipeExtractorStripped.flatMap { it.outputJar }))
     implementation("com.github.TeamNewPipe:nanojson:e9d656ddb49a412a5a0a5d5ef20ca7ef09549996")
     implementation("org.jsoup:jsoup:1.22.2")
     implementation("com.google.code.findbugs:jsr305:3.0.2")

@@ -3,10 +3,27 @@ name: Android Release APK
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'backend/**'
+      - 'web/**'
+      - 'tv/**'
+      - 'licenses/**'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/deploy-backend.yml'
+      - '.github/workflows/contributors-image.yml'
+      - '.github/workflows/update-contributors.yml'
+      - '.github/workflows/close-issue.yml'
+      - '.github/workflows/build-lyra-*.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-prod-release:
@@ -78,12 +95,23 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Native CMake Build (arm64-v8a)
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/.cxx
+            app/build/intermediates/cxx
+          key: cxx-arm64-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'app/src/main/cpp/**', 'native/analyzer/**') }}
+          restore-keys: |
+            cxx-arm64-${{ runner.os }}-
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Build Signed Prod Release APK (Phone Only)
         run: |
           ./gradlew :app:assembleProdRelease \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true" \
             -Pbitchord.bundleWear=false \
             -PbitchordVersionCode=${{ steps.version.outputs.version_code }} \
             -PbitchordVersionName=${{ steps.version.outputs.version_name }} \

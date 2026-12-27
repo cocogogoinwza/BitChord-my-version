@@ -68,6 +68,31 @@
 # cover the generated serializers, and keeping the classes too costs little.
 -keep @kotlinx.serialization.Serializable class com.music.bitchord.** { *; }
 -keep @kotlinx.serialization.Serializable class com.my.kizzy.** { *; }
+# Keep generated $$serializer, Companion, serializer() entrypoints (including
+# @Serializable objects and private nested models used by Add-on, Proxy, and
+# Lyrics JSON), and custom KSerializers under R8 full mode.
+-keep,includedescriptorclasses class com.music.bitchord.**$$serializer { *; }
+-keep,includedescriptorclasses class com.my.kizzy.**$$serializer { *; }
+-keepclassmembers class com.music.bitchord.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.music.bitchord.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclassmembers class com.my.kizzy.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.my.kizzy.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class * implements kotlinx.serialization.KSerializer { *; }
+
+# Keep enum values()/valueOf() for enums serialized inside @Serializable models
+# (e.g. SourceKind in SourceConfig, ProxyMode/ProxyProtocol in SourceProxy) and prefs.
+-keepclassmembers enum com.music.bitchord.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
 # ---- WebView bridges ------------------------------------------------------------
 # PoToken minting and the Spotify token page call back into these from JavaScript.
@@ -98,3 +123,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn com.android.org.conscrypt.**
 -dontwarn io.github.muntashirakon.adb.**
+
+# ---- Google Cast ---------------------------------------------------------------
+# Instantiated by class name from AndroidManifest.xml meta-data.
+-keep class com.music.bitchord.playback.cast.CastOptionsProvider { *; }
