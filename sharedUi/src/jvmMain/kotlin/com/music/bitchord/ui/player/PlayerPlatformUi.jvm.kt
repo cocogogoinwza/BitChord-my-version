@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
@@ -25,6 +26,9 @@ internal actual fun uptimeMillis(): Long = (System.nanoTime() - startNanos) / 1_
 
 // Skia blurs at every size; there is no platform floor to check.
 internal actual val renderEffectBlurSupported: Boolean = true
+
+internal actual val lyricGlowMaskConfig: ImageBitmapConfig
+    get() = ImageBitmapConfig.Argb8888
 
 internal actual val supportsLyricStripMarquee: Boolean = false
 

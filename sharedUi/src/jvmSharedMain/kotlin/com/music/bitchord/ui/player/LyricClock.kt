@@ -50,6 +50,12 @@ internal class LyricClock(startMs: Long) {
     var displayedMs: Double = startMs.toDouble()
         private set
 
+    /** Learned playback rate used to convert song-ms deadlines into wall-clock sleep durations. */
+    val currentRate: Double get() = rate
+
+    /** Whether the clock is currently rolling through a short seek or catch-up glide. */
+    val isGliding: Boolean get() = !glideStartMs.isNaN()
+
     private var lastNowMs = Double.NaN
 
     // The newest reading seen, to tell a new one from the same one again.

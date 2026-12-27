@@ -8,6 +8,7 @@ import android.window.OnBackInvokedDispatcher
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
@@ -21,6 +22,9 @@ internal actual fun uptimeMillis(): Long = SystemClock.uptimeMillis()
 // RenderEffect, API 31+; `Modifier.blur` is a no-op below it.
 internal actual val renderEffectBlurSupported: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+internal actual val lyricGlowMaskConfig: ImageBitmapConfig
+    get() = ImageBitmapConfig.Alpha8
 
 internal actual val supportsLyricStripMarquee: Boolean = true
 

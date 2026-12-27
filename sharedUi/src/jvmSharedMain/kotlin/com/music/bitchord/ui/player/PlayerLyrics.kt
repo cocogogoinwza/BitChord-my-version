@@ -3,6 +3,7 @@ package com.music.bitchord.ui.player
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -80,9 +81,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
@@ -91,16 +90,26 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.withSaveLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -108,6 +117,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -118,13 +130,17 @@ import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextMotion
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -150,11 +166,15 @@ import com.music.bitchord.ui.rememberIsForeground
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -449,8 +469,113 @@ private const val SKELETON_PERIOD_MS = 1_400
 /** What a line reads at while the list is being scrolled by hand. */
 private const val BROWSING_ALPHA = 0.8f
 
-/** The playing line sits at 1; the rest sit fractionally back from it. */
-internal const val INACTIVE_SCALE = 0.98f
+/** Distance-based scale falloff replacing uniform inactive scaling for clearer depth without GPU blur. */
+private val LINE_FALLOFF_SCALE = floatArrayOf(1.0f, 0.97f, 0.94f, 0.91f, 0.88f)
+
+internal fun lyricFalloffScale(distance: Int): Float =
+    LINE_FALLOFF_SCALE[distance.coerceIn(0, LINE_FALLOFF_SCALE.lastIndex)]
+
+internal fun lyricRowTargetScale(
+    distance: Int,
+    isSynced: Boolean,
+    isActive: Boolean,
+    browsing: Boolean,
+    pressed: Boolean,
+): Float {
+    val restScale = when {
+        !isSynced || isActive || browsing -> 1.0f
+        else -> lyricFalloffScale(distance)
+    }
+    return if (pressed) restScale * PRESSED_SCALE else restScale
+}
+
+internal const val LYRIC_SETTLE_STAGGER_STEP_MS = 35
+internal const val LYRIC_SETTLE_STAGGER_MAX_STEPS = 4
+internal const val LYRIC_SCALE_SETTLE_BASE_MS = 440
+internal const val LYRIC_SCALE_SETTLE_STAGGER_STEP_MS = 45
+internal const val LYRIC_PRESS_SCALE_MS = 120
+
+internal fun lyricSettleDurationMs(distance: Int, baseMs: Int, stepMs: Int): Int =
+    baseMs + distance.coerceIn(0, LYRIC_SETTLE_STAGGER_MAX_STEPS) * stepMs
+
+internal data class LyricRowLook(
+    val alpha: Float,
+    val scale: Float,
+)
+
+@Stable
+internal class LyricRowLookState(initial: LyricRowLook) {
+    private class Segment(
+        val from: LyricRowLook,
+        val to: LyricRowLook,
+        val alphaMs: Int,
+        val scaleMs: Int,
+        val clock: Animatable<Float, AnimationVector1D>,
+    )
+
+    private var segment by mutableStateOf(
+        Segment(initial, initial, alphaMs = 0, scaleMs = 0, clock = Animatable(0f)),
+    )
+
+    private fun mix(from: Float, to: Float, durationMs: Int, seg: Segment): Float {
+        if (from == to || durationMs <= 0) return to
+        val t = (seg.clock.value / durationMs).coerceIn(0f, 1f)
+        return from + (to - from) * LYRIC_EASING.transform(t)
+    }
+
+    val alpha: Float
+        get() {
+            val seg = segment
+            return mix(seg.from.alpha, seg.to.alpha, seg.alphaMs, seg)
+        }
+
+    val scale: Float
+        get() {
+            val seg = segment
+            return mix(seg.from.scale, seg.to.scale, seg.scaleMs, seg)
+        }
+
+    fun snapTo(target: LyricRowLook) {
+        if (segment.from == target && segment.to == target) return
+        segment = Segment(target, target, 0, 0, Animatable(0f))
+    }
+
+    suspend fun animateTo(target: LyricRowLook, alphaMs: Int, scaleMs: Int) {
+        if (segment.to == target) return
+        val current = LyricRowLook(alpha = alpha, scale = scale)
+        val total = maxOf(
+            if (current.alpha != target.alpha) alphaMs else 0,
+            if (current.scale != target.scale) scaleMs else 0,
+        )
+        if (total <= 0) {
+            segment = Segment(target, target, 0, 0, Animatable(0f))
+            return
+        }
+        val clock = Animatable(0f)
+        segment = Segment(current, target, alphaMs, scaleMs, clock)
+        clock.animateTo(total.toFloat(), tween(total, easing = LinearEasing))
+        // Collapse to settled segment so graphicsLayer stops observing clock.value.
+        segment = Segment(target, target, 0, 0, clock)
+    }
+}
+
+internal val LYRIC_LINE_HEIGHT_STYLE = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.Both,
+)
+
+internal fun lyricPanelTextStyle(
+    base: TextStyle,
+    isSynced: Boolean,
+    alignEnd: Boolean,
+): TextStyle = base.copy(
+    fontSize = if (isSynced) 34.sp else 30.sp,
+    lineHeight = if (isSynced) 41.sp else 38.sp,
+    fontWeight = FontWeight.ExtraBold,
+    textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+    textMotion = TextMotion.Animated,
+    lineHeightStyle = LYRIC_LINE_HEIGHT_STYLE,
+)
 
 /** A line under a finger dips, the way a button does. */
 private const val PRESSED_SCALE = 0.96f
@@ -653,7 +778,11 @@ internal fun CurrentLyricStrip(
     var stripRtl by remember { mutableStateOf(false) }
     var activeText by remember { mutableStateOf("") }
     if (isSynced) {
-        val clock = rememberLyricClock(trackKey, playhead, isPlaying)
+        val hasWordTimings = remember(lines) { hasAnyWordTimings(lines) }
+        val deadlineSchedule = remember(lines, hasWordTimings) {
+            if (!hasWordTimings) buildLyricDeadlineSchedule(lines) else null
+        }
+        val clock = rememberLyricClock(trackKey, playhead, isPlaying, deadlineSchedule = deadlineSchedule)
         val index by remember(lines) {
             derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }
         }
@@ -772,12 +901,124 @@ private fun nanosToMs(nanos: Long): Double = nanos / 1_000_000.0
  * lambda, only the draw phase re-runs each frame. Read in composition, the
  * whole line would recompose sixty times a second.
  */
+internal const val DEADLINE_FRAME_SYNC_WINDOW_MS = 48L
+
+internal fun hasAnyWordTimings(
+    lines: List<LyricLine>,
+    subLines: List<LyricLine>? = null,
+): Boolean {
+    fun List<LyricLine>.anyWordSynced(): Boolean = any { line ->
+        line.isWordSynced || line.background?.isWordSynced == true
+    }
+    return lines.anyWordSynced() || (subLines?.anyWordSynced() == true)
+}
+
+internal class LyricDeadlineSchedule(
+    val deadlinesMs: LongArray,
+    val liveIntervalsStartMs: LongArray,
+    val liveIntervalsEndMs: LongArray,
+) {
+    fun isInLiveInterval(positionMs: Long): Boolean {
+        for (i in liveIntervalsStartMs.indices) {
+            if (positionMs >= liveIntervalsStartMs[i] && positionMs < liveIntervalsEndMs[i]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Index of the active deadline bucket (`0..deadlinesMs.size`), changes only when crossing a deadline. */
+    fun bucketIndex(positionMs: Long): Int {
+        val idx = deadlinesMs.binarySearch(positionMs)
+        return if (idx >= 0) idx + 1 else -idx - 1
+    }
+
+    /** Smallest deadline strictly greater than [positionMs], or null if past the last deadline. */
+    fun nextDeadlineMs(positionMs: Long): Long? {
+        val nextIdx = bucketIndex(positionMs)
+        return if (nextIdx in deadlinesMs.indices) deadlinesMs[nextIdx] else null
+    }
+}
+
+internal fun buildLyricDeadlineSchedule(lines: List<LyricLine>): LyricDeadlineSchedule {
+    if (lines.isEmpty()) return LyricDeadlineSchedule(LongArray(0), LongArray(0), LongArray(0))
+    val deadlines = ArrayList<Long>(lines.size * 2)
+    val liveStarts = ArrayList<Long>()
+    val liveEnds = ArrayList<Long>()
+    for (i in lines.indices) {
+        val line = lines[i]
+        deadlines.add(line.timeMs)
+        if (i == 0) {
+            if (line.timeMs > 0L) {
+                deadlines.add((line.timeMs - SCROLL_LEAD_MIN_MS).coerceAtLeast(0L))
+            }
+        } else {
+            val gap = line.timeMs - lines[i - 1].leadEndMs
+            val lead = gap.coerceIn(SCROLL_LEAD_MIN_MS, SCROLL_LEAD_MAX_MS)
+            deadlines.add((line.timeMs - lead).coerceAtLeast(0L))
+        }
+        line.sungUntilMs?.let { until ->
+            deadlines.add(until)
+            deadlines.add((until - SCROLL_LEAD_MIN_MS).coerceAtLeast(0L))
+        }
+        line.background?.let { bg ->
+            deadlines.add(bg.timeMs)
+            bg.sungUntilMs?.let { deadlines.add(it) }
+        }
+        if (line.isGap) {
+            val until = lines.getOrNull(i + 1)?.timeMs ?: line.endMs
+            if (until > line.timeMs) {
+                liveStarts.add(line.timeMs)
+                liveEnds.add(until)
+                deadlines.add(until)
+            }
+        }
+    }
+    deadlines.sort()
+    val unique = ArrayList<Long>(deadlines.size)
+    var prev = Long.MIN_VALUE
+    for (t in deadlines) {
+        if (t != prev) {
+            unique.add(t)
+            prev = t
+        }
+    }
+    return LyricDeadlineSchedule(
+        deadlinesMs = unique.toLongArray(),
+        liveIntervalsStartMs = liveStarts.toLongArray(),
+        liveIntervalsEndMs = liveEnds.toLongArray(),
+    )
+}
+
+/**
+ * Returns:
+ * - `0L` when the clock should run frame-by-frame (`withFrameNanos`): inside an active
+ *   instrumental gap dot animation, during a seek glide, or within [DEADLINE_FRAME_SYNC_WINDOW_MS]
+ *   of the next deadline.
+ * - `> 0L` (wall-clock ms to `delay(...)`) when safely between line boundaries.
+ * - `null` when past the final deadline and no live interval/glide is active.
+ */
+internal fun computeDeadlineSleepMs(
+    positionMs: Long,
+    schedule: LyricDeadlineSchedule,
+    playbackRate: Double = 1.0,
+    isGliding: Boolean = false,
+): Long? {
+    if (isGliding || schedule.isInLiveInterval(positionMs)) return 0L
+    val next = schedule.nextDeadlineMs(positionMs) ?: return null
+    val safeRate = if (playbackRate.isFinite() && playbackRate > 0.0) playbackRate.coerceIn(0.25, 4.0) else 1.0
+    val remainingWallMs = ((next - positionMs).toDouble() / safeRate).toLong()
+    if (remainingWallMs <= DEADLINE_FRAME_SYNC_WINDOW_MS) return 0L
+    return (remainingWallMs - DEADLINE_FRAME_SYNC_WINDOW_MS).coerceAtLeast(1L)
+}
+
 @Composable
 private fun rememberLyricClock(
     trackKey: Any,
     playhead: LyricPlayhead,
     isPlaying: Boolean,
     active: Boolean = true,
+    deadlineSchedule: LyricDeadlineSchedule? = null,
 ): MutableLongState {
     val clock = remember(trackKey) {
         mutableLongStateOf(Snapshot.withoutReadObservation { playhead.positionMs })
@@ -807,18 +1048,77 @@ private fun rememberLyricClock(
     // One loop for the whole run, reading the playhead itself. Keyed on the
     // reading instead, every reading restarted it, and each restart spent a
     // frame waiting for its first frame time — a hitch twice a second.
-    LaunchedEffect(engine, playhead, isPlaying, active, foreground) {
+    LaunchedEffect(engine, playhead, isPlaying, active, foreground, deadlineSchedule) {
         if (!isPlaying || !active || !foreground) return@LaunchedEffect
         engine.restart()
-        while (true) {
-            withFrameNanos { frameNanos ->
-                // Readings are stamped on the System.nanoTime clock. The frame
-                // time is that clock too wherever it is a vsync stamp, and is
-                // preferred for being evenly spaced; anywhere it is not, the
-                // two are seconds apart and the real clock is used instead.
-                val system = System.nanoTime()
-                val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
-                clock.longValue = engine.frame(nanosToMs(now), playhead.reading(isPlaying))
+        if (deadlineSchedule == null) {
+            while (true) {
+                withFrameNanos { frameNanos ->
+                    // Readings are stamped on the System.nanoTime clock. The frame
+                    // time is that clock too wherever it is a vsync stamp, and is
+                    // preferred for being evenly spaced; anywhere it is not, the
+                    // two are seconds apart and the real clock is used instead.
+                    val system = System.nanoTime()
+                    val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                    clock.longValue = engine.frame(nanosToMs(now), playhead.reading(isPlaying))
+                }
+            }
+        } else {
+            var firstSample = true
+            var lastPublishedDiscontinuity = Long.MIN_VALUE
+            var lastBucket = Int.MIN_VALUE
+            fun publishIfNeeded(pos: Long, discontinuity: Long, force: Boolean) {
+                val bucket = deadlineSchedule.bucketIndex(pos)
+                if (force ||
+                    deadlineSchedule.isInLiveInterval(pos) ||
+                    engine.isGliding ||
+                    bucket != lastBucket ||
+                    discontinuity != lastPublishedDiscontinuity
+                ) {
+                    clock.longValue = pos
+                    lastBucket = bucket
+                    lastPublishedDiscontinuity = discontinuity
+                }
+            }
+            snapshotFlow { playhead.reading(isPlaying) }.collectLatest { reading ->
+                val initialPos = engine.frame(nanosToMs(System.nanoTime()), reading)
+                if (!reading.isPlaying) {
+                    clock.longValue = initialPos
+                    lastBucket = deadlineSchedule.bucketIndex(initialPos)
+                    lastPublishedDiscontinuity = reading.discontinuity
+                    firstSample = false
+                    return@collectLatest
+                }
+                publishIfNeeded(initialPos, reading.discontinuity, force = firstSample)
+                firstSample = false
+                var pos = initialPos
+                while (true) {
+                    val sleepMs = computeDeadlineSleepMs(
+                        positionMs = pos,
+                        schedule = deadlineSchedule,
+                        playbackRate = engine.currentRate,
+                        isGliding = engine.isGliding,
+                    ) ?: break
+                    if (sleepMs == 0L) {
+                        pos = withFrameNanos { frameNanos ->
+                            val system = System.nanoTime()
+                            val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                            val liveReading = playhead.reading(isPlaying)
+                            engine.frame(nanosToMs(now), liveReading).also { p ->
+                                publishIfNeeded(p, liveReading.discontinuity, force = false)
+                            }
+                        }
+                    } else {
+                        delay(sleepMs)
+                        val liveReading = playhead.reading(isPlaying)
+                        pos = engine.frame(nanosToMs(System.nanoTime()), liveReading)
+                        if (!liveReading.isPlaying) {
+                            clock.longValue = pos
+                            break
+                        }
+                        publishIfNeeded(pos, liveReading.discontinuity, force = false)
+                    }
+                }
             }
         }
     }
@@ -847,6 +1147,185 @@ private const val SAME_CLOCK_NANOS = 250_000_000L
  * it belongs to, which is the part that reads as light coming off a carried
  * note rather than a drop shadow sitting under the line.
  */
+internal const val GLOW_RASTER_SCALE = 0.5f
+internal const val GLOW_SHADOW_RADIUS_MULTIPLIER = 1.5f
+internal const val GLOW_MAX_MASK_SIDE = 512
+internal const val GLOW_MAX_FULL_SIDE = 2048
+private const val GLOW_MAX_STYLE_BUCKETS = 4
+private val GLOW_PREWARM_FRAME_BUDGET = 2.milliseconds
+private val GLOW_TRANSPARENT_BRUSH = SolidColor(Color.White.copy(alpha = 0f))
+
+internal data class GlowRasterMetrics(
+    val padPx: Float,
+    val fullWidth: Int,
+    val fullHeight: Int,
+    val maskWidth: Int,
+    val maskHeight: Int,
+    val scale: Float,
+)
+
+internal fun computeGlowRasterMetrics(
+    glyphWidthPx: Float,
+    glyphHeightPx: Float,
+    shadowBlurPx: Float,
+): GlowRasterMetrics {
+    val safeBlur = shadowBlurPx.coerceAtLeast(1f)
+    val padPx = ceil(safeBlur * 2f).coerceAtLeast(2f)
+    val lw = maxOf(1f, glyphWidthPx.coerceAtLeast(0f) + padPx * 2f)
+    val lh = maxOf(1f, glyphHeightPx.coerceAtLeast(0f) + padPx * 2f)
+    val fullW = ceil(lw).toInt().coerceIn(1, GLOW_MAX_FULL_SIDE)
+    val fullH = ceil(lh).toInt().coerceIn(1, GLOW_MAX_FULL_SIDE)
+    val scale = minOf(GLOW_RASTER_SCALE, GLOW_MAX_MASK_SIDE.toFloat() / maxOf(lw, lh))
+    val maskW = ceil(lw * scale).toInt().coerceIn(1, GLOW_MAX_MASK_SIDE)
+    val maskH = ceil(lh * scale).toInt().coerceIn(1, GLOW_MAX_MASK_SIDE)
+    return GlowRasterMetrics(padPx, fullW, fullH, maskW, maskH, scale)
+}
+
+internal fun collectGrowingGlyphs(line: LyricLine): List<Char> {
+    if (line.growingWords.isEmpty() || line.text.isEmpty()) return emptyList()
+    val seen = LinkedHashSet<Char>()
+    val length = line.text.length
+    for (word in line.growingWords) {
+        val span = line.wordSpans.getOrNull(word.index) ?: continue
+        val last = minOf(span.last, length - 1)
+        for (charIndex in span.first..last) {
+            val ch = line.text[charIndex]
+            if (!ch.isWhitespace()) seen.add(ch)
+        }
+    }
+    return seen.toList()
+}
+
+private class BakedGlyphGlow(
+    val bitmap: ImageBitmap,
+    val padPx: Float,
+    val scale: Float,
+    val glyphWidthPx: Float,
+    val glyphBaselinePx: Float,
+)
+
+private class GlowStyleBucket(
+    val style: TextStyle,
+    val shadowBlurPx: Float,
+) {
+    private val ascii = arrayOfNulls<BakedGlyphGlow>(128)
+    private val extra = HashMap<Char, BakedGlyphGlow>()
+
+    fun peek(ch: Char): BakedGlyphGlow? =
+        if (ch.code < ascii.size) ascii[ch.code] else extra[ch]
+
+    fun put(ch: Char, baked: BakedGlyphGlow) {
+        if (ch.code < ascii.size) {
+            ascii[ch.code] = baked
+        } else {
+            extra[ch] = baked
+        }
+    }
+}
+
+private class LyricGlowCache {
+    private val buckets = ArrayList<GlowStyleBucket>(GLOW_MAX_STYLE_BUCKETS)
+    private val rasterScope = CanvasDrawScope()
+
+    fun bucketFor(style: TextStyle, shadowBlurPx: Float): GlowStyleBucket {
+        for (i in buckets.indices) {
+            val existing = buckets[i]
+            if (existing.style == style && abs(existing.shadowBlurPx - shadowBlurPx) < 0.25f) {
+                return existing
+            }
+        }
+        val created = GlowStyleBucket(style, shadowBlurPx)
+        if (buckets.size >= GLOW_MAX_STYLE_BUCKETS) {
+            buckets.removeAt(0)
+        }
+        buckets.add(created)
+        return created
+    }
+
+    fun obtain(
+        bucket: GlowStyleBucket,
+        ch: Char,
+        textMeasurer: TextMeasurer,
+        density: Density,
+    ): BakedGlyphGlow {
+        bucket.peek(ch)?.let { return it }
+        val charLayout = textMeasurer.measure(text = ch.toString(), style = bucket.style)
+        val glyphW = charLayout.size.width.toFloat()
+        val glyphH = charLayout.size.height.toFloat()
+        val metrics = computeGlowRasterMetrics(glyphW, glyphH, bucket.shadowBlurPx)
+        val full = ImageBitmap(metrics.fullWidth, metrics.fullHeight, lyricGlowMaskConfig)
+        rasterScope.draw(
+            density = density,
+            layoutDirection = LayoutDirection.Ltr,
+            canvas = Canvas(full),
+            size = Size(metrics.fullWidth.toFloat(), metrics.fullHeight.toFloat()),
+        ) {
+            drawRect(color = Color.Transparent, blendMode = BlendMode.Clear)
+            drawText(
+                textLayoutResult = charLayout,
+                topLeft = Offset(metrics.padPx, metrics.padPx),
+                brush = GLOW_TRANSPARENT_BRUSH,
+                shadow = Shadow(
+                    color = Color.White,
+                    offset = Offset.Zero,
+                    blurRadius = bucket.shadowBlurPx,
+                ),
+            )
+        }
+        val mask = ImageBitmap(metrics.maskWidth, metrics.maskHeight, lyricGlowMaskConfig)
+        rasterScope.draw(
+            density = density,
+            layoutDirection = LayoutDirection.Ltr,
+            canvas = Canvas(mask),
+            size = Size(metrics.maskWidth.toFloat(), metrics.maskHeight.toFloat()),
+        ) {
+            drawRect(color = Color.Transparent, blendMode = BlendMode.Clear)
+            withTransform({ scale(metrics.scale, metrics.scale, Offset.Zero) }) {
+                drawImage(
+                    image = full,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(metrics.fullWidth, metrics.fullHeight),
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(metrics.fullWidth, metrics.fullHeight),
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        }
+        mask.prepareToDraw()
+        val baked = BakedGlyphGlow(
+            bitmap = mask,
+            padPx = metrics.padPx,
+            scale = metrics.scale,
+            glyphWidthPx = glyphW,
+            glyphBaselinePx = charLayout.getLineBaseline(0),
+        )
+        bucket.put(ch, baked)
+        return baked
+    }
+
+    suspend fun prewarmLine(
+        bucket: GlowStyleBucket,
+        line: LyricLine,
+        textMeasurer: TextMeasurer,
+        density: Density,
+    ): Boolean {
+        val glyphs = collectGrowingGlyphs(line)
+        if (glyphs.isEmpty()) return false
+        var mark = TimeSource.Monotonic.markNow()
+        var bakedAny = false
+        for (ch in glyphs) {
+            if (bucket.peek(ch) != null) continue
+            obtain(bucket, ch, textMeasurer, density)
+            bakedAny = true
+            if (mark.elapsedNow() >= GLOW_PREWARM_FRAME_BUDGET) {
+                withFrameNanos { }
+                mark = TimeSource.Monotonic.markNow()
+            }
+        }
+        return bakedAny
+    }
+}
+
 @Composable
 private fun SweptLyricLine(
     line: LyricLine,
@@ -860,7 +1339,9 @@ private fun SweptLyricLine(
     glowAlpha: () -> Float = { 0f },
     glowRadius: Dp = GLOW_RADIUS,
     glowRoom: Dp = 0.dp,
-    glowLayerOutset: Dp = 0.dp,
+    textMeasurer: TextMeasurer,
+    glowCache: LyricGlowCache,
+    prewarmGlow: Boolean = false,
     feather: Boolean = false,
     rise: Boolean = true,
     alignEnd: Boolean = false,
@@ -873,10 +1354,9 @@ private fun SweptLyricLine(
     val hasGlowTarget = remember(line) { line.growingWords.isNotEmpty() }
 
     // Filled in and read back a letter at a time inside the draw lambdas, and
-    // shared by all three copies of the line — they draw one after another on
-    // the same thread, so there is only ever one letter in hand. Held here
-    // rather than allocated per frame: a held word is seven letters at the
-    // outside, but this runs on every frame of every line that has one.
+    // shared across passes — they draw sequentially on the same thread, so
+    // there is only ever one letter in hand. Held here rather than allocated
+    // per frame.
     val growth = remember { CharGrowth() }
 
     // Where this line is in its own animation — not started, moving, or done —
@@ -884,12 +1364,6 @@ private fun SweptLyricLine(
     // draw passes below read the clock only while it says moving; on either
     // side they draw a position that looks identical to any other there (see
     // [LyricLine.animatesFromMs]), so a line nobody is singing never redraws.
-    //
-    // Read in draw, every line on screen used to redraw on every frame of
-    // playback, and each line away from the playing one sits under a blur
-    // that then had to be worked out again — most of the panel's frame, for a
-    // picture that had not changed. Paused, nothing moved, which is why the
-    // panel was smooth paused and slow playing.
     val phase = remember(line, clock) {
         derivedStateOf(structuralEqualityPolicy()) {
             val now = clock.longValue
@@ -908,28 +1382,8 @@ private fun SweptLyricLine(
         }
     }
 
-    // Carried by every copy: identical insets keep them laying out identically,
-    // and the inset is what gives the blurred copy's layer somewhere to put the
-    // halo. Sits inside the blur and outside the draw lambdas, so text-layout
-    // coordinates and draw coordinates still agree.
-    //
-    // Off unless asked for. Only the full panel can afford it — it takes the
-    // space back off its own row spacing and content padding. Handed to the
-    // one-line strip above the scrubber, where there is no glow to make room
-    // for and nothing paying the space back, it just left the line sitting in
-    // a pocket of air with the chevron pushed off it.
     val room = if (glowRoom > 0.dp) Modifier.padding(glowRoom) else Modifier
 
-    // Sits outside [room] and outside the sweep, so what it moves is the
-    // finished picture of the word — dim tail, lit head and all — rather than
-    // one copy sliding out from under another. Carried by both copies from the
-    // same arithmetic, which is what keeps them on top of each other.
-    //
-    // Off for the one-line strip above the scrubber ([rise] = false). The lift
-    // belongs to a page of lyrics, where a word rising out of the line it sits
-    // in is the thing being read; on a single line pinned between the credits
-    // and the slider it has nothing to rise away from and reads as the strip
-    // itself twitching.
     val riseAgainst: (Modifier) -> Modifier = { inner ->
         if (!rise) {
             inner
@@ -970,6 +1424,53 @@ private fun SweptLyricLine(
         }
     }
 
+    val glowModifier = if (showGlow && hasGlowTarget) {
+        val density = LocalDensity.current
+        val shadowBlurPx = with(density) { glowRadius.toPx() * GLOW_SHADOW_RADIUS_MULTIPLIER }
+        val glyphStyle = remember(style) {
+            style.copy(
+                color = Color.Unspecified,
+                textAlign = TextAlign.Left,
+                textDirection = TextDirection.Ltr,
+            )
+        }
+        val bucket = remember(glowCache, glyphStyle, shadowBlurPx) {
+            glowCache.bucketFor(glyphStyle, shadowBlurPx)
+        }
+        val glowTint = remember(color) { ColorFilter.tint(color) }
+        var glowReadyVersion by remember(bucket, line) { mutableIntStateOf(0) }
+        LaunchedEffect(bucket, line, prewarmGlow) {
+            if (prewarmGlow && glowCache.prewarmLine(bucket, line, textMeasurer, density)) {
+                glowReadyVersion++
+            }
+        }
+        Modifier.drawBehind {
+            val baseAlpha = glowAlpha()
+            if (baseAlpha <= 0.005f) return@drawBehind
+            val measured = layout ?: return@drawBehind
+            val positionMs = drawnAt()
+            if (!line.isGrowing(positionMs)) return@drawBehind
+            // Observed only when actively glowing so a finished prewarm paints
+            // immediately even while playback is paused on a held word.
+            @Suppress("UNUSED_EXPRESSION")
+            glowReadyVersion
+            drawPrebakedGlow(
+                layout = measured,
+                line = line,
+                positionMs = positionMs,
+                inset = glowRoom.toPx(),
+                peak = WORD_RISE.toPx(),
+                rise = rise,
+                baseAlpha = baseAlpha,
+                bucket = bucket,
+                glowTint = glowTint,
+                growth = growth,
+            )
+        }
+    } else {
+        Modifier
+    }
+
     val right = alignsRight(line.text, alignEnd, laneLocked)
     Box(
         modifier.lyricParticles(layout, translationProgress, glowRoom),
@@ -982,47 +1483,10 @@ private fun SweptLyricLine(
             maxLines = maxLines,
             overflow = overflow,
             onTextLayout = { layout = it },
-            modifier = Modifier
+            modifier = glowModifier
                 .graphicsLayer { alpha = dimAlpha() }
                 .then(riseAgainst(room)),
         )
-        if (showGlow && hasGlowTarget) {
-            val glowAlphaLayer = if (glowLayerOutset > 0.dp) {
-                Modifier.alphaLayerWithOutset(alpha = glowAlpha, outset = glowLayerOutset)
-            } else {
-                Modifier.graphicsLayer { alpha = glowAlpha() }
-            }
-            Text(
-                text = line.text,
-                style = style,
-                color = color,
-                maxLines = maxLines,
-                overflow = overflow,
-                modifier = glowAlphaLayer
-                    .blur(glowRadius, BlurredEdgeTreatment.Unbounded)
-                    .then(room)
-                    // Each letter is masked to its own brightness with DstIn,
-                    // which needs a layer of its own to erase into — against the
-                    // backdrop it would take the artwork with it.
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        // Deliberately not the shared sweep: that lights
-                        // everything sung so far, and this lights only the words
-                        // being held. Most lines draw nothing here at all, which
-                        // is the whole difference between this and a halo
-                        // travelling under the highlight.
-                        val measured = layout ?: return@drawWithContent
-                        glowGrown(
-                            layout = measured,
-                            line = line,
-                            positionMs = drawnAt(),
-                            inset = glowRoom.toPx(),
-                            peak = WORD_RISE.toPx(),
-                            growth = growth,
-                        )
-                    },
-            )
-        }
         Text(
             text = line.text,
             style = style,
@@ -1050,69 +1514,67 @@ private fun SweptLyricLine(
 }
 
 /**
- * Draws this text clipped to the letters of the words being held, each at its
- * own brightness — the light the singing is actually giving off, rather than a
- * band of it dragged along behind the highlight.
- *
- * Nothing at all on a line of ordinary syllables: the words that light up are
- * the ones held long enough to have earned it, so a verse of patter is simply
- * dark and costs one comparison to establish. That selectiveness is the point.
- * A glow present on every word is a property of the highlight; a glow that
- * arrives only when a note is carried is a property of the voice.
- *
- * Each letter is masked to its own bloom rather than drawn at it, because the
- * caller's layer is what this erases into — see [SweptLyricLine]. The mask
- * lands before the blur, so what spreads is already the right brightness.
+ * Draws pre-baked half-resolution glow masks behind the held words using
+ * fixed-function SrcOver tinting, eliminating live per-frame Gaussian blur and
+ * offscreen DstIn passes on mobile GPUs.
  */
-private fun ContentDrawScope.glowGrown(
+@Suppress("LongParameterList")
+private fun DrawScope.drawPrebakedGlow(
     layout: TextLayoutResult,
     line: LyricLine,
     positionMs: Long,
     inset: Float,
     peak: Float,
+    rise: Boolean,
+    baseAlpha: Float,
+    bucket: GlowStyleBucket,
+    glowTint: ColorFilter,
     growth: CharGrowth,
 ) {
-    if (!line.isGrowing(positionMs)) return
     val em = layout.layoutInput.style.fontSize.toPx()
-    val length = layout.layoutInput.text.length
+    val text = layout.layoutInput.text.text
+    val length = text.length
     for (word in line.growingWords) {
         if (positionMs < word.startMs || positionMs > word.restsAtMs) continue
         val span = line.wordSpans[word.index]
         val fall = line.wordFall(word.index, positionMs)
         for (char in span.first..minOf(span.last, length - 1)) {
+            val ch = text[char]
+            if (ch.isWhitespace()) continue
+            val baked = bucket.peek(ch) ?: continue
             word.sampleInto(char - span.first, positionMs, growth)
             if (growth.bloom <= 0.01f) continue
+            val letterAlpha = (growth.bloom * baseAlpha).coerceIn(0f, 1f)
+            if (letterAlpha <= 0.005f) continue
             val visualLine = layout.getLineForOffset(char)
-            // Row-aware, for the same reason the sweep is; see [xOn].
             val from = layout.xOn(char, visualLine, inset)
             val to = layout.xOn(char + 1, visualLine, inset)
             if (to <= from) continue
-            val dx = growth.shift * em
-            val dy = -growth.rise * peak * fall
             val rowTop = layout.getLineTop(visualLine) + inset
             val bottom = layout.getLineBottom(visualLine) + inset
-            val overhang = (to - from) * (growth.scale - 1f) / 2f
-            clipRect(
-                left = from - overhang + dx,
-                top = rowTop - peak * GROW_HEADROOM,
-                right = to + overhang + dx,
-                bottom = bottom,
-            ) {
-                translate(left = dx, top = dy) {
-                    scale(
-                        growth.scale,
-                        growth.scale,
-                        Offset((from + to) / 2f, (rowTop + bottom) / 2f),
-                    ) {
-                        this@glowGrown.drawContent()
-                    }
+            val centerX = (from + to) / 2f
+            val centerY = (rowTop + bottom) / 2f
+            val glyphLeftX = centerX - baked.glyphWidthPx / 2f
+            val glyphTopY = layout.getLineBaseline(visualLine) + inset - baked.glyphBaselinePx
+            val dx = if (rise) growth.shift * em else 0f
+            val dy = if (rise) -growth.rise * peak * fall else 0f
+            withTransform({
+                if (rise) {
+                    translate(left = dx, top = dy)
+                    scale(growth.scale, growth.scale, Offset(centerX, centerY))
                 }
-                // Scoped to this letter's own clip, so it takes this letter's
-                // brightness down and leaves its neighbours — which have their
-                // own, a beat behind — where they are.
-                drawRect(
-                    color = Color.White.copy(alpha = growth.bloom),
-                    blendMode = BlendMode.DstIn,
+                translate(left = glyphLeftX - baked.padPx, top = glyphTopY - baked.padPx)
+                scale(1f / baked.scale, 1f / baked.scale, Offset.Zero)
+            }) {
+                drawImage(
+                    image = baked.bitmap,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(baked.bitmap.width, baked.bitmap.height),
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(baked.bitmap.width, baked.bitmap.height),
+                    alpha = letterAlpha,
+                    colorFilter = glowTint,
+                    filterQuality = FilterQuality.Low,
                 )
             }
         }
@@ -1937,10 +2399,20 @@ internal fun LyricsPanel(
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
-    val clock = rememberLyricClock(trackKey, playhead, isPlaying, active)
+    val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
+    val hasWordTimings = remember(lines, subLines) { hasAnyWordTimings(lines, subLines) }
+    val deadlineSchedule = remember(lines, isSynced, hasWordTimings) {
+        if (isSynced && !hasWordTimings) buildLyricDeadlineSchedule(lines) else null
+    }
+    val clock = rememberLyricClock(
+        trackKey = trackKey,
+        playhead = playhead,
+        isPlaying = isPlaying,
+        active = active && isSynced,
+        deadlineSchedule = deadlineSchedule,
+    )
     val subReveal = rememberSubLyricsReveal(subLines, trackKey)
 
-    val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
     // Only a song that actually names a second voice is laid out as one. A
     // single-voice song has every line on the left already, so splitting the
     // panel into lanes for it would just be a narrower panel.
@@ -2007,8 +2479,9 @@ internal fun LyricsPanel(
     val lyricsBlur by PlayerSettings.lyricsBlur.collectAsStateWithLifecycle()
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
 
-    val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
-        renderEffectBlurSupported
+    val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur
+    val textMeasurer = rememberTextMeasurer()
+    val glowCache = remember(trackKey) { LyricGlowCache() }
     val edgeDensity = LocalDensity.current
     val topEdgeFadePx = with(edgeDensity) { LYRICS_TOP_EDGE_FADE.toPx() }
     val bottomEdgeFadePx = with(edgeDensity) { LYRICS_BOTTOM_EDGE_FADE.toPx() }
@@ -2258,19 +2731,23 @@ internal fun LyricsPanel(
             // rows around it stay readable so you can follow back over what was
             // just sung as well as ahead, and everything past that recedes to
             // the same floor rather than fading to nothing.
-            val lineAlphaState = animateFloatAsState(
-                targetValue = when {
-                    !isSynced -> 0.95f
-                    isActive -> 1f
-                    // Reading by hand is not following along: the stack flattens
-                    // to one brightness so no row is being pointed at.
-                    browsing -> BROWSING_ALPHA
-                    else -> lyricFalloffAlpha(distance, centerFocus)
-                },
-                animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
-                label = "lyricAlpha",
-            )
+            val targetAlpha = when {
+                !isSynced -> 0.95f
+                isActive -> 1f
+                // Reading by hand is not following along: the stack flattens
+                // to one brightness so no row is being pointed at.
+                browsing -> BROWSING_ALPHA
+                else -> lyricFalloffAlpha(distance, centerFocus)
+            }
             if (line.isGap) {
+                val lineAlphaState = animateFloatAsState(
+                    targetValue = targetAlpha,
+                    animationSpec = tween(
+                        durationMillis = if (reduceAnimation) 0 else LYRIC_SETTLE_MS,
+                        easing = LYRIC_EASING,
+                    ),
+                    label = "lyricAlpha",
+                )
                 // A break counts itself out rather than being marked: three
                 // dots lighting in turn across the interlude, so a long one
                 // reads as time running down instead of a symbol parked on
@@ -2357,21 +2834,15 @@ internal fun LyricsPanel(
                 }
             } else {
                 val alignEnd = duet && line.alignment == LyricAlignment.End
-                val style = if (isSynced) {
-                    MaterialTheme.typography.headlineLarge.copy(
-                        fontSize = 34.sp,
-                        lineHeight = 41.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
-                    )
-                } else {
-                    MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 30.sp,
-                        lineHeight = 38.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
-                    )
-                }
+                val style = lyricPanelTextStyle(
+                    base = if (isSynced) {
+                        MaterialTheme.typography.headlineLarge
+                    } else {
+                        MaterialTheme.typography.headlineMedium
+                    },
+                    isSynced = isSynced,
+                    alignEnd = alignEnd,
+                )
                 // The stack sits fractionally back and the playing line comes
                 // forward to meet you, rather than the playing line swelling
                 // past the others — a smaller move, and one that doesn't push
@@ -2390,18 +2861,37 @@ internal fun LyricsPanel(
                 val staggerDelay = behind.coerceIn(0, STAGGER_STEPS) * STAGGER_STEP_MS
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
-                val scaleState = animateFloatAsState(
-                    targetValue = when {
-                        pressed -> PRESSED_SCALE
-                        isActive -> 1f
-                        else -> INACTIVE_SCALE
-                    },
-                    animationSpec = tween(
-                        durationMillis = if (pressed) 120 else LYRIC_SETTLE_MS,
-                        easing = LYRIC_EASING,
-                    ),
-                    label = "lyricScale",
+                val targetScale = lyricRowTargetScale(
+                    distance = distance,
+                    isSynced = isSynced,
+                    isActive = isActive,
+                    browsing = browsing,
+                    pressed = pressed,
                 )
+                val lookTarget = LyricRowLook(alpha = targetAlpha, scale = targetScale)
+                val lookState = remember(trackKey) { LyricRowLookState(lookTarget) }
+                val settleDistance = if (!isSynced || browsing) 0 else distance
+                val alphaSettleMs = if (reduceAnimation) 0 else lyricSettleDurationMs(
+                    distance = settleDistance,
+                    baseMs = LYRIC_SETTLE_MS,
+                    stepMs = LYRIC_SETTLE_STAGGER_STEP_MS,
+                )
+                val scaleSettleMs = when {
+                    reduceAnimation -> 0
+                    pressed -> LYRIC_PRESS_SCALE_MS
+                    else -> lyricSettleDurationMs(
+                        distance = settleDistance,
+                        baseMs = LYRIC_SCALE_SETTLE_BASE_MS,
+                        stepMs = LYRIC_SCALE_SETTLE_STAGGER_STEP_MS,
+                    )
+                }
+                LaunchedEffect(lookState, lookTarget, alphaSettleMs, scaleSettleMs) {
+                    if (alphaSettleMs <= 0 && scaleSettleMs <= 0) {
+                        lookState.snapTo(lookTarget)
+                    } else {
+                        lookState.animateTo(lookTarget, alphaSettleMs, scaleSettleMs)
+                    }
+                }
                 // Apple's bloom on the line being sung. Only animate on lines
                 // that actually hold a GrowingWord, and defer alpha reads to draw.
                 val hasGrowingWords = remember(line) { line.growingWords.isNotEmpty() }
@@ -2427,7 +2917,7 @@ internal fun LyricsPanel(
                         end = if (duet && !alignEnd) DUET_LANE else 0.dp,
                     )
                     .graphicsLayer {
-                        val s = scaleState.value
+                        val s = lookState.scale
                         scaleX = s
                         scaleY = s
                         transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
@@ -2451,7 +2941,7 @@ internal fun LyricsPanel(
                             }
                         }
                         translationY = staggerY
-                        alpha = lineAlphaState.value * listState.layoutInfo.edgeAlphaFor(
+                        alpha = lookState.alpha * listState.layoutInfo.edgeAlphaFor(
                             index = index,
                             topFadePx = topEdgeFadePx,
                             bottomFadePx = bottomEdgeFadePx,
@@ -2569,11 +3059,14 @@ internal fun LyricsPanel(
                         synced = isSynced,
                         browsing = browsing,
                         picking = picking,
-                        showGlow = glowState != null && isActive,
+                        showGlow = glowState != null,
                         glowAlpha = { glowState?.value ?: 0f },
                         room = GLOW_ROOM,
                         alignEnd = alignEnd,
                         laneLocked = duet,
+                        textMeasurer = textMeasurer,
+                        glowCache = glowCache,
+                        prewarmGlow = glowState != null && (isActive || distance <= 2),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     // A line the service handed back unchanged ("falling
@@ -2593,6 +3086,8 @@ internal fun LyricsPanel(
                             alignEnd = alignEnd,
                             laneLocked = true,
                             rise = false,
+                            textMeasurer = textMeasurer,
+                            glowCache = glowCache,
                             // Only the rows actually in front of the reader get the
                             // particle pass. Sixty rows' worth of glyph boxes is a
                             // layout walk per frame for text nobody is looking at.
@@ -2636,6 +3131,8 @@ internal fun LyricsPanel(
                                 alignEnd = alignEnd,
                                 laneLocked = duet,
                                 rise = false,
+                                textMeasurer = textMeasurer,
+                                glowCache = glowCache,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     // No top inset: the lead's own bottom room is
@@ -2664,6 +3161,8 @@ internal fun LyricsPanel(
                                         alignEnd = alignEnd,
                                         laneLocked = duet,
                                         rise = false,
+                                        textMeasurer = textMeasurer,
+                                        glowCache = glowCache,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .revealBelow(subReveal.progress)
@@ -2716,6 +3215,9 @@ private fun PanelVoice(
      * movement competes with the line being read and makes the row look busy.
      */
     rise: Boolean = true,
+    textMeasurer: TextMeasurer,
+    glowCache: LyricGlowCache,
+    prewarmGlow: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     // Vazirmatn for Persian/Arabic-script lines; Latin lines keep the player's font.
@@ -2744,6 +3246,9 @@ private fun PanelVoice(
             showGlow = showGlow,
             glowAlpha = glowAlpha,
             glowRoom = room,
+            textMeasurer = textMeasurer,
+            glowCache = glowCache,
+            prewarmGlow = prewarmGlow,
             feather = isActive,
             rise = rise,
             alignEnd = alignEnd,
@@ -3003,6 +3508,7 @@ private fun CurrentLyricLine(
     // above this strip shift up and down as lines change language.
     val stripStyle = MaterialTheme.typography.titleMedium.copy(
         lineHeight = STRIP_LINE_HEIGHT,
+        textMotion = TextMotion.Animated,
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
             trim = LineHeightStyle.Trim.None,
@@ -3080,8 +3586,9 @@ private fun CurrentLyricLine(
     // rows put it on the left (mirrored) and right-align the text.
     val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val lyricsBlur by PlayerSettings.lyricsBlur.collectAsStateWithLifecycle()
-    val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
-        renderEffectBlurSupported
+    val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur
+    val textMeasurer = rememberTextMeasurer()
+    val glowCache = remember(trackKey) { LyricGlowCache() }
     val glow by animateFloatAsState(
         targetValue = if (glowing) GLOW_ALPHA else 0f,
         animationSpec = tween(durationMillis = 420),
@@ -3187,7 +3694,9 @@ private fun CurrentLyricLine(
                     overflow = TextOverflow.Ellipsis,
                     showGlow = itemIndex == index && glow > 0.01f,
                     glowAlpha = { if (itemIndex == index) glow else 0f },
-                    glowLayerOutset = GLOW_ROOM,
+                    textMeasurer = textMeasurer,
+                    glowCache = glowCache,
+                    prewarmGlow = itemIndex == index && glow > 0.01f,
                     feather = itemIndex == index,
                     rise = false,
                     modifier = scrolling,

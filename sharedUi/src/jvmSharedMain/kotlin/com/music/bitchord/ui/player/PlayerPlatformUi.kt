@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.player
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.drawscope.DrawScope
 
 /** Milliseconds on the clock `SystemClock.uptimeMillis` reads on the phone. */
@@ -8,6 +9,9 @@ internal expect fun uptimeMillis(): Long
 
 /** Whether `Modifier.blur` actually blurs here, rather than being a no-op. */
 internal expect val renderEffectBlurSupported: Boolean
+
+/** Preferred pixel format for pre-baked lyric glow masks (Alpha8 on Android, Argb8888 on desktop Skia). */
+internal expect val lyricGlowMaskConfig: ImageBitmapConfig
 
 /** The playback-synced marquee is only used in the Android player strip. */
 internal expect val supportsLyricStripMarquee: Boolean
