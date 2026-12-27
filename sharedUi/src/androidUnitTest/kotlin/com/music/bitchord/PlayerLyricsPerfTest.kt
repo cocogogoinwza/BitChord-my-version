@@ -15,9 +15,7 @@ import com.music.bitchord.ui.player.GLOW_MAX_FULL_SIDE
 import com.music.bitchord.ui.player.GLOW_MAX_MASK_SIDE
 import com.music.bitchord.ui.player.GLOW_RADIUS
 import com.music.bitchord.ui.player.GLOW_RASTER_SCALE
-import com.music.bitchord.ui.player.LYRIC_SCALE_SETTLE_BASE_MS
-import com.music.bitchord.ui.player.LYRIC_SCALE_SETTLE_STAGGER_STEP_MS
-import com.music.bitchord.ui.player.LYRIC_SETTLE_STAGGER_MAX_STEPS
+import com.music.bitchord.ui.player.INACTIVE_SCALE
 import com.music.bitchord.ui.player.WIPE_FEATHER_EM
 import com.music.bitchord.ui.player.WORD_RISE
 import com.music.bitchord.ui.player.buildLyricDeadlineSchedule
@@ -26,11 +24,9 @@ import com.music.bitchord.ui.player.computeDeadlineSleepMs
 import com.music.bitchord.ui.player.computeGlowRasterMetrics
 import com.music.bitchord.ui.player.hasAnyWordTimings
 import com.music.bitchord.ui.player.lyricFalloffAlpha
-import com.music.bitchord.ui.player.lyricFalloffScale
 import com.music.bitchord.ui.player.lyricPanelTextStyle
 import com.music.bitchord.ui.player.lyricRowEdgeAlpha
 import com.music.bitchord.ui.player.lyricRowTargetScale
-import com.music.bitchord.ui.player.lyricSettleDurationMs
 import kotlin.math.ceil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -152,7 +148,7 @@ class PlayerLyricsPerfTest {
 
     @Test
     fun lyricsMotionConstantsMatchAmLyricsProportions() {
-        assertEquals(1.0f, lyricFalloffScale(0), 0.0001f)
+        assertEquals(1.0f, INACTIVE_SCALE, 0.0001f)
         assertEquals(0.90f, BACKING_REST_SCALE, 0.0001f)
         assertEquals(1.5.dp, WORD_RISE)
         assertEquals(4.dp, GLOW_RADIUS)
@@ -160,33 +156,11 @@ class PlayerLyricsPerfTest {
     }
 
     @Test
-    fun falloffScaleAndStaggeredSettleCreateDepthAndSafePressDip() {
-        assertEquals(1.0f, lyricFalloffScale(-2), 0.0001f)
-        val expected = listOf(1.0f, 0.97f, 0.94f, 0.91f, 0.88f, 0.88f, 0.88f)
-        expected.forEachIndexed { distance, scale ->
-            assertEquals("Unexpected scale at distance $distance", scale, lyricFalloffScale(distance), 0.0001f)
-        }
-
-        assertEquals(1.0f, lyricRowTargetScale(4, isSynced = true, isActive = true, browsing = false, pressed = false), 0.0001f)
-        assertEquals(1.0f, lyricRowTargetScale(4, isSynced = true, isActive = false, browsing = true, pressed = false), 0.0001f)
-        assertEquals(1.0f, lyricRowTargetScale(4, isSynced = false, isActive = false, browsing = false, pressed = false), 0.0001f)
-        assertEquals(0.91f, lyricRowTargetScale(3, isSynced = true, isActive = false, browsing = false, pressed = false), 0.0001f)
-        val pressedActive = lyricRowTargetScale(0, isSynced = true, isActive = true, browsing = false, pressed = true)
-        assertEquals(0.96f, pressedActive, 0.0001f)
-        val pressedFar = lyricRowTargetScale(4, isSynced = true, isActive = false, browsing = false, pressed = true)
-        assertEquals(0.88f * 0.96f, pressedFar, 0.0001f)
-        assertTrue("Pressed far row must dip below its rest scale", pressedFar < 0.88f)
-
-        var previousDuration = -1
-        for (d in 0..LYRIC_SETTLE_STAGGER_MAX_STEPS) {
-            val duration = lyricSettleDurationMs(d, LYRIC_SCALE_SETTLE_BASE_MS, LYRIC_SCALE_SETTLE_STAGGER_STEP_MS)
-            assertTrue("Expected monotonically increasing duration at $d", duration > previousDuration)
-            previousDuration = duration
-        }
-        assertEquals(
-            previousDuration,
-            lyricSettleDurationMs(LYRIC_SETTLE_STAGGER_MAX_STEPS + 5, LYRIC_SCALE_SETTLE_BASE_MS, LYRIC_SCALE_SETTLE_STAGGER_STEP_MS),
-        )
+    fun rowScaleStaysUniformAcrossActiveAndInactiveAndDipsOnPress() {
+        assertEquals(1.0f, lyricRowTargetScale(isActive = true, pressed = false), 0.0001f)
+        assertEquals(INACTIVE_SCALE, lyricRowTargetScale(isActive = false, pressed = false), 0.0001f)
+        assertEquals(0.96f, lyricRowTargetScale(isActive = true, pressed = true), 0.0001f)
+        assertEquals(0.96f, lyricRowTargetScale(isActive = false, pressed = true), 0.0001f)
     }
 
     @Test

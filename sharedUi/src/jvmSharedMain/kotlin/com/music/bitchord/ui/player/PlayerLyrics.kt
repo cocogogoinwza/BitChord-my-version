@@ -469,34 +469,19 @@ private const val SKELETON_PERIOD_MS = 1_400
 /** What a line reads at while the list is being scrolled by hand. */
 private const val BROWSING_ALPHA = 0.8f
 
-/** Distance-based scale falloff replacing uniform inactive scaling for clearer depth without GPU blur. */
-private val LINE_FALLOFF_SCALE = floatArrayOf(1.0f, 0.97f, 0.94f, 0.91f, 0.88f)
-
-internal fun lyricFalloffScale(distance: Int): Float =
-    LINE_FALLOFF_SCALE[distance.coerceIn(0, LINE_FALLOFF_SCALE.lastIndex)]
+/** Keep inactive rows at a steady scale so hierarchy is carried cleanly by alpha alone. */
+internal const val INACTIVE_SCALE = 1.0f
 
 internal fun lyricRowTargetScale(
-    distance: Int,
-    isSynced: Boolean,
     isActive: Boolean,
-    browsing: Boolean,
     pressed: Boolean,
-): Float {
-    val restScale = when {
-        !isSynced || isActive || browsing -> 1.0f
-        else -> lyricFalloffScale(distance)
-    }
-    return if (pressed) restScale * PRESSED_SCALE else restScale
+): Float = when {
+    pressed -> PRESSED_SCALE
+    isActive -> 1.0f
+    else -> INACTIVE_SCALE
 }
 
-internal const val LYRIC_SETTLE_STAGGER_STEP_MS = 35
-internal const val LYRIC_SETTLE_STAGGER_MAX_STEPS = 4
-internal const val LYRIC_SCALE_SETTLE_BASE_MS = 440
-internal const val LYRIC_SCALE_SETTLE_STAGGER_STEP_MS = 45
 internal const val LYRIC_PRESS_SCALE_MS = 120
-
-internal fun lyricSettleDurationMs(distance: Int, baseMs: Int, stepMs: Int): Int =
-    baseMs + distance.coerceIn(0, LYRIC_SETTLE_STAGGER_MAX_STEPS) * stepMs
 
 internal data class LyricRowLook(
     val alpha: Float,
@@ -2862,29 +2847,13 @@ internal fun LyricsPanel(
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
                 val targetScale = lyricRowTargetScale(
-                    distance = distance,
-                    isSynced = isSynced,
                     isActive = isActive,
-                    browsing = browsing,
                     pressed = pressed,
                 )
                 val lookTarget = LyricRowLook(alpha = targetAlpha, scale = targetScale)
                 val lookState = remember(trackKey) { LyricRowLookState(lookTarget) }
-                val settleDistance = if (!isSynced || browsing) 0 else distance
-                val alphaSettleMs = if (reduceAnimation) 0 else lyricSettleDurationMs(
-                    distance = settleDistance,
-                    baseMs = LYRIC_SETTLE_MS,
-                    stepMs = LYRIC_SETTLE_STAGGER_STEP_MS,
-                )
-                val scaleSettleMs = when {
-                    reduceAnimation -> 0
-                    pressed -> LYRIC_PRESS_SCALE_MS
-                    else -> lyricSettleDurationMs(
-                        distance = settleDistance,
-                        baseMs = LYRIC_SCALE_SETTLE_BASE_MS,
-                        stepMs = LYRIC_SCALE_SETTLE_STAGGER_STEP_MS,
-                    )
-                }
+                val alphaSettleMs = if (reduceAnimation) 0 else LYRIC_SETTLE_MS
+                val scaleSettleMs = if (reduceAnimation) 0 else LYRIC_PRESS_SCALE_MS
                 LaunchedEffect(lookState, lookTarget, alphaSettleMs, scaleSettleMs) {
                     if (alphaSettleMs <= 0 && scaleSettleMs <= 0) {
                         lookState.snapTo(lookTarget)
