@@ -5245,13 +5245,23 @@ private fun BitChordApp(
                             playerBackdrop.release()
                         }
                     }
+                    val heldPlayerMenuUp = songActions != null && menuFromPlayer
+                    var playerMenuHazeActive by remember { mutableStateOf(false) }
+                    LaunchedEffect(heldPlayerMenuUp, reduceDynamicBlur) {
+                        if (heldPlayerMenuUp && !reduceDynamicBlur) {
+                            playerMenuHazeActive = true
+                        } else {
+                            if (playerMenuHazeActive) delay(SNAPSHOT_RELEASE_DELAY_MS)
+                            playerMenuHazeActive = false
+                        }
+                    }
                     Box(
                         when {
                             reduceDynamicBlur -> Modifier
                             playerLiveCanvas -> Modifier.layerBackdrop(livePlayerBackdrop)
                             else -> Modifier.snapshotBackdropSource(playerBackdrop)
                         }.then(
-                            if (reduceDynamicBlur) Modifier else Modifier.hazeSource(playerMenuHaze),
+                            if (reduceDynamicBlur || !playerMenuHazeActive) Modifier else Modifier.hazeSource(playerMenuHaze),
                         ),
                     ) {
                         CompositionLocalProvider(LocalPlayerDock provides activeDock) {

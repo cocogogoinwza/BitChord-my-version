@@ -2031,6 +2031,7 @@ fun NowPlayingScreen(
                     accountName = accountName,
                     onOpenOutput = openAudioOutput,
                     onOpenMembers = openListenTogetherMembers,
+                    isPlaying = isPlaying,
                 )
             }
         }
@@ -2439,6 +2440,7 @@ fun NowPlayingScreen(
                             PlaybackQualityLabel(
                                 song = song,
                                 isLoading = isLoading,
+                                isPlaying = isPlaying,
                                 modifier = Modifier
                                     .align(Alignment.Center)
                                     .padding(horizontal = 8.dp),
@@ -2579,20 +2581,22 @@ fun NowPlayingScreen(
                     background = { backgroundModifier ->
                         // The whole screen is the sheets' frost source: there is
                         // no full-bleed banner here to be it instead.
+                        val recordBackdropForShare = lyricPicker.picking || lyricsShare != null
+                        val landscapeQueueHazeActive = !frostOff && (queueOpen || lyricPicker.picking)
                         if (!landscapeThemedBackdrop) {
                             fullArtworkBlurContent(
                                 backgroundModifier
-                                    .recordBackdrop(backdropLayer)
-                                    .hazeSource(playerHaze)
-                                    .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier),
+                                    .then(if (recordBackdropForShare) Modifier.recordBackdrop(backdropLayer) else Modifier)
+                                    .then(if (!frostOff) Modifier.hazeSource(playerHaze) else Modifier)
+                                    .then(if (landscapeQueueHazeActive) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier),
                             )
                         } else {
                             Box(
                                 backgroundModifier
-                                    .recordBackdrop(backdropLayer)
-                                    .hazeSource(playerHaze),
+                                    .then(if (recordBackdropForShare) Modifier.recordBackdrop(backdropLayer) else Modifier)
+                                    .then(if (!frostOff) Modifier.hazeSource(playerHaze) else Modifier),
                             ) {
-                                val queueFrost = if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier
+                                val queueFrost = if (landscapeQueueHazeActive) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier
                                 if (landscapeLegacyBackdrop) {
                                     LegacyMeshBackdrop(
                                         ambient = ambient,
@@ -2833,6 +2837,7 @@ fun NowPlayingScreen(
                                     onOpenAlbum = onOpenAlbum,
                                     onOpenArtist = onOpenArtist,
                                     iconSize = 25.dp,
+                                    marqueeEnabled = isPlaying,
                                 )
                             },
                             lyricStrip = if (syncedLyricsEnabled && !hideLyricsPreview) {
@@ -2866,6 +2871,7 @@ fun NowPlayingScreen(
                                     PlaybackQualityLabel(
                                         song = song,
                                         isLoading = isLoading,
+                                        isPlaying = isPlaying,
                                         modifier = Modifier
                                             .align(Alignment.Center)
                                             .padding(horizontal = 8.dp),
@@ -3026,6 +3032,11 @@ fun NowPlayingScreen(
                     animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
                     label = "fullArtworkBackdropCrossfade",
                 )
+                val recordBackdropForShare = lyricPicker.picking || lyricsShare != null
+                val portraitPlayerHazeActive = !frostOff && (
+                    !(lyricsOpen || queueOpen) || !collapseDone || overlayOpen.value || mixing
+                )
+                val portraitQueueHazeActive = !frostOff && (queueOpen || queueDragging || lyricPicker.picking)
                 // One layer for all three, recorded for a shared lyrics card.
                 //
                 // And a source of the player's frost, under the sleeve and the
@@ -3035,8 +3046,8 @@ fun NowPlayingScreen(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .recordBackdrop(backdropLayer)
-                        .hazeSource(playerHaze, zIndex = -1f),
+                        .then(if (recordBackdropForShare) Modifier.recordBackdrop(backdropLayer) else Modifier)
+                        .then(if (portraitPlayerHazeActive) Modifier.hazeSource(playerHaze, zIndex = -1f) else Modifier),
                 ) {
                     if (legacyMeshBackdrop) {
                         // v1.5's backdrop, restored verbatim: no seam, because the blobs
@@ -3051,7 +3062,7 @@ fun NowPlayingScreen(
                             canvasKey = ambientCanvasKey,
                             trackKey = song.videoId,
                             modifier = Modifier
-                                .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
+                                .then(if (portraitQueueHazeActive) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
                                 .graphicsLayer { alpha = 1f - fullArtworkBackdropAlpha },
                         )
                     }
@@ -3072,7 +3083,7 @@ fun NowPlayingScreen(
                             imageUrl = remoteArt,
                             canvasFrame = { canvasFrame.takeIf { canvasOwnsAmbient } },
                             canvasKey = ambientCanvasKey,
-                            modifier = if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier,
+                            modifier = if (portraitQueueHazeActive) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier,
                             seamTarget = {
                                 val stillBottom = stillBottomPx()
                                 when {
@@ -3092,7 +3103,7 @@ fun NowPlayingScreen(
                     }
                     fullArtworkBlurContent(
                         Modifier
-                            .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
+                            .then(if (portraitQueueHazeActive) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
                             .graphicsLayer { alpha = fullArtworkBackdropAlpha },
                     )
                 }
@@ -3126,7 +3137,7 @@ fun NowPlayingScreen(
                                     }
                                 }
                                 .then(if (heroMode) Modifier.artworkBottomFade({ 1f }, { HERO_FADE_FRACTION }) else Modifier)
-                                .hazeSource(playerHaze),
+                                .then(if (portraitPlayerHazeActive) Modifier.hazeSource(playerHaze) else Modifier),
                         )
                     }
                     CanvasPresentationHost(heroClipMounted, standbyClip) { clip, standby ->
@@ -3267,7 +3278,7 @@ fun NowPlayingScreen(
                                     if (fullscreen || portrait) Modifier.fillMaxSize()
                                     else Modifier.fillMaxWidth().height(heroHeight),
                                 )
-                                .hazeSource(playerHaze),
+                                .then(if (portraitPlayerHazeActive) Modifier.hazeSource(playerHaze) else Modifier),
                         )
                     }
                 }
@@ -4005,7 +4016,7 @@ fun NowPlayingScreen(
                                 // Haze must observe the drawable layer itself, the
                                 // banner included — a source on the surrounding layout
                                 // only captured its mesh backdrop.
-                                .hazeSource(playerHaze)
+                                .then(if (portraitPlayerHazeActive) Modifier.hazeSource(playerHaze) else Modifier)
                                 .graphicsLayer {
                                     // Hands its opacity to a full-bleed clip as the clip
                                     // takes over, and takes it straight back if there
@@ -4488,7 +4499,7 @@ fun NowPlayingScreen(
                                 // first, so a collapse a tap asked for stops the crawl
                                 // with the tap, instead of a frame into the movement.
                                 val scrolls = {
-                                    !(lyricsOpen || queueOpen || queueDragging) && !collapsePastSettling
+                                    isPlaying && !(lyricsOpen || queueOpen || queueDragging) && !collapsePastSettling
                                 }
                                 SlidingSongInfo(
                                     song = song,
@@ -4634,7 +4645,7 @@ fun NowPlayingScreen(
                                         .graphicsLayer { alpha = if (lyricsPanelVisible) panelFade.value else 0f }
                                         // Above the mesh, so the share bar frosts the words
                                         // under it and not just the backdrop.
-                                        .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = 1f) else Modifier),
+                                        .then(if (!frostOff && lyricPicker.picking) Modifier.hazeSource(queueHaze, zIndex = 1f) else Modifier),
                                 ) { particleProgress ->
                                     LyricsPanel(
                                         lines = lyrics.orEmpty(),
@@ -4926,6 +4937,7 @@ fun NowPlayingScreen(
                         PlaybackQualityLabel(
                             song = song,
                             isLoading = isLoading,
+                            isPlaying = isPlaying,
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .padding(horizontal = 8.dp),

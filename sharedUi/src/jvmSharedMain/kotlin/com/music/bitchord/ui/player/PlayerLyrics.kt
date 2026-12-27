@@ -115,6 +115,8 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.withSaveLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -555,16 +557,17 @@ internal class LyricRowLookState(initial: LyricRowLook) {
         val to: LyricRowLook,
         val alphaMs: Int,
         val scaleMs: Int,
-        val clock: Animatable<Float, AnimationVector1D>,
+        val settled: Boolean,
     )
 
+    private val clock = Animatable(0f)
     private var segment by mutableStateOf(
-        Segment(initial, initial, alphaMs = 0, scaleMs = 0, clock = Animatable(0f)),
+        Segment(initial, initial, alphaMs = 0, scaleMs = 0, settled = true),
     )
 
     private fun mix(from: Float, to: Float, durationMs: Int, seg: Segment): Float {
-        if (from == to || durationMs <= 0) return to
-        val t = (seg.clock.value / durationMs).coerceIn(0f, 1f)
+        if (seg.settled || from == to || durationMs <= 0) return to
+        val t = (clock.value / durationMs).coerceIn(0f, 1f)
         return from + (to - from) * LYRIC_EASING.transform(t)
     }
 
@@ -587,8 +590,8 @@ internal class LyricRowLookState(initial: LyricRowLook) {
         }
 
     fun snapTo(target: LyricRowLook) {
-        if (segment.from == target && segment.to == target) return
-        segment = Segment(target, target, 0, 0, Animatable(0f))
+        if (segment.settled && segment.to == target) return
+        segment = Segment(target, target, 0, 0, settled = true)
     }
 
     suspend fun animateTo(target: LyricRowLook, alphaMs: Int, scaleMs: Int) {
@@ -599,14 +602,14 @@ internal class LyricRowLookState(initial: LyricRowLook) {
             if (current.scale != target.scale) scaleMs else 0,
         )
         if (total <= 0) {
-            segment = Segment(target, target, 0, 0, Animatable(0f))
+            segment = Segment(target, target, 0, 0, settled = true)
             return
         }
-        val clock = Animatable(0f)
-        segment = Segment(current, target, alphaMs, scaleMs, clock)
+        clock.snapTo(0f)
+        segment = Segment(current, target, alphaMs, scaleMs, settled = false)
         clock.animateTo(total.toFloat(), tween(total, easing = LinearEasing))
         // Collapse to settled segment so graphicsLayer stops observing clock.value.
-        segment = Segment(target, target, 0, 0, clock)
+        segment = Segment(target, target, 0, 0, settled = true)
     }
 }
 
@@ -694,6 +697,25 @@ private val MAX_STAGGER_DELTA = 64.dp
 private class ScrollRun(val id: Int, val delta: Float, val durationMs: Int) {
     /** The last row to arrive does so this long after the panel sets off. */
     val spanMs: Float get() = durationMs + STAGGER_STEP_MS * STAGGER_STEPS
+}
+
+internal fun computeRowStaggerY(
+    index: Int,
+    focusLine: Int,
+    runDelta: Float,
+    runSpanMs: Float,
+    elapsedMs: Float,
+    maxStaggerPx: Float,
+): Float {
+    if (runDelta == 0f || elapsedMs >= runSpanMs || maxStaggerPx <= 0f) return 0f
+    val behind = if (runDelta >= 0f) index - focusLine else focusLine - index
+    val staggerDelay = behind.coerceIn(0, STAGGER_STEPS) * STAGGER_STEP_MS
+    if (staggerDelay <= 0f) return 0f
+    val cappedDelta = runDelta.coerceIn(-maxStaggerPx, maxStaggerPx)
+    return cappedDelta * STAGGER_STRENGTH * (
+        lyricSpringProgress(elapsedMs) -
+            lyricSpringProgress(elapsedMs - staggerDelay)
+        )
 }
 
 /**
@@ -1452,7 +1474,9 @@ private fun SweptLyricLine(
                             inset = glowRoom.toPx(),
                             peak = WORD_RISE.toPx(),
                             growth = growth,
-                        )
+                        ) {
+                            this@drawWithContent.drawContent()
+                        }
                     }
                 }
                 .then(inner)
@@ -1522,6 +1546,56 @@ private fun SweptLyricLine(
         Modifier
     }
 
+    val litModifier = Modifier
+        .drawWithCache {
+            val litLayer = obtainGraphicsLayer()
+            onDrawWithContent {
+                val position = drawnAt()
+                // Not started: nothing lit; avoid recording or drawing an offscreen layer.
+                if (position <= line.timeMs) return@onDrawWithContent
+                val measured = layout
+                val needsFeather = feather && position < line.endMs
+                val shouldLift = rise && line.words.isNotEmpty() && line.isLifted(position)
+                if (!needsFeather) {
+                    if (shouldLift && measured != null) {
+                        riseWith(
+                            layout = measured,
+                            line = line,
+                            positionMs = position,
+                            inset = glowRoom.toPx(),
+                            peak = WORD_RISE.toPx(),
+                            growth = growth,
+                        ) {
+                            this@onDrawWithContent.drawContent()
+                        }
+                    } else {
+                        drawContent()
+                    }
+                    return@onDrawWithContent
+                }
+                litLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
+                litLayer.record {
+                    this@onDrawWithContent.drawContent()
+                }
+                if (shouldLift && measured != null) {
+                    riseWith(
+                        layout = measured,
+                        line = line,
+                        positionMs = position,
+                        inset = glowRoom.toPx(),
+                        peak = WORD_RISE.toPx(),
+                        growth = growth,
+                    ) {
+                        drawLayer(litLayer)
+                    }
+                } else {
+                    drawLayer(litLayer)
+                }
+            }
+        }
+        .then(room)
+        .then(sweep)
+
     val right = alignsRight(line.text, alignEnd, laneLocked)
     Box(
         modifier.lyricParticles(layout, translationProgress, glowRoom),
@@ -1535,7 +1609,18 @@ private fun SweptLyricLine(
             overflow = overflow,
             onTextLayout = { layout = it },
             modifier = glowModifier
-                .graphicsLayer { alpha = dimAlpha() }
+                .graphicsLayer {
+                    alpha = dimAlpha()
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }
+                .drawWithContent {
+                    // Once fully swept, the lit copy above covers every glyph at full alpha.
+                    // Skipping the occluded dim pass halves past-line text rasterization and
+                    // keeps outer ModulateAlpha pixel-identical to Auto (no double-alpha stacking).
+                    if (drawnAt() < line.endMs) {
+                        drawContent()
+                    }
+                }
                 .then(riseAgainst(room)),
         )
         Text(
@@ -1544,22 +1629,10 @@ private fun SweptLyricLine(
             color = color,
             maxLines = maxLines,
             overflow = overflow,
-            // The feather erases into this layer, so the layer has to exist —
-            // and only while it is being drawn. Every line carrying one would
-            // put the whole panel through an offscreen buffer to soften an edge
-            // that at most two of them have.
-            modifier = riseAgainst(
-                Modifier
-                    .graphicsLayer {
-                        compositingStrategy = if (feather) {
-                            CompositingStrategy.Offscreen
-                        } else {
-                            CompositingStrategy.Auto
-                        }
-                    }
-                    .then(room)
-                    .then(sweep),
-            ),
+            // Record the feathered sweep once into an offscreen GraphicsLayer so lifted
+            // words and per-character grows only replay the finished layer instead of
+            // rerunning DstIn multiple times per frame or erasing neighbour overhangs.
+            modifier = litModifier,
         )
     }
 }
@@ -1645,16 +1718,17 @@ private fun DrawScope.drawPrebakedGlow(
  * Costs nothing at all until something is off the floor: a line with no lift
  * on it draws exactly once, the same as it did before any of this.
  */
-private fun ContentDrawScope.riseWith(
+private fun DrawScope.riseWith(
     layout: TextLayoutResult,
     line: LyricLine,
     positionMs: Long,
     inset: Float,
     peak: Float,
     growth: CharGrowth,
+    drawSlice: DrawScope.() -> Unit,
 ) {
     if (!line.isLifted(positionMs)) {
-        drawContent()
+        drawSlice()
         return
     }
     val em = layout.layoutInput.style.fontSize.toPx()
@@ -1692,22 +1766,22 @@ private fun ContentDrawScope.riseWith(
             if (to <= from) continue
             // Everything between the last risen word and this one is flat, and
             // goes down in a single piece however many words that spans.
-            if (start > at) sliceRisen(edge, top, from, bottom, 0f)
+            if (start > at) sliceRisen(edge, top, from, bottom, 0f, drawSlice)
             if (held != null) {
                 growEach(
                     layout, held, line, positionMs, visualLine,
-                    start, end, top, bottom, inset, peak, em, growth,
+                    start, end, top, bottom, inset, peak, em, growth, drawSlice,
                 )
             } else {
                 // Only what is off the floor gets room above the row to be off
                 // it in; see [top].
-                sliceRisen(from, top - peak, to, bottom, -lift * peak)
+                sliceRisen(from, top - peak, to, bottom, -lift * peak, drawSlice)
             }
             at = end
             edge = to
         }
         if (at < lineEnd) {
-            sliceRisen(edge, top, layout.getLineRight(visualLine) + inset, bottom, 0f)
+            sliceRisen(edge, top, layout.getLineRight(visualLine) + inset, bottom, 0f, drawSlice)
         }
     }
 }
@@ -1727,7 +1801,7 @@ private fun ContentDrawScope.riseWith(
  * would be an obvious double image across a whole line.
  */
 @Suppress("LongParameterList")
-private fun ContentDrawScope.growEach(
+private fun DrawScope.growEach(
     layout: TextLayoutResult,
     word: GrowingWord,
     line: LyricLine,
@@ -1741,6 +1815,7 @@ private fun ContentDrawScope.growEach(
     peak: Float,
     em: Float,
     growth: CharGrowth,
+    drawSlice: DrawScope.() -> Unit,
 ) {
     // The settle is shared with every other word: a letter comes to rest at the
     // same small lift, and then goes down with the rest of the line.
@@ -1768,7 +1843,7 @@ private fun ContentDrawScope.growEach(
         ) {
             translate(left = dx) {
                 scale(growth.scale, growth.scale, Offset((from + to) / 2f, middle)) {
-                    this@growEach.drawContent()
+                    drawSlice()
                 }
             }
         }
@@ -1822,16 +1897,17 @@ private fun TextLayoutResult.xOn(offset: Int, visualLine: Int, inset: Float): Fl
 }
 
 /** One piece of a line, clipped to its own width and drawn at its own height. */
-private fun ContentDrawScope.sliceRisen(
+private fun DrawScope.sliceRisen(
     from: Float,
     top: Float,
     to: Float,
     bottom: Float,
     dy: Float,
+    drawSlice: DrawScope.() -> Unit,
 ) {
     if (to <= from) return
     clipShiftedDown(left = from, top = top, right = to, bottom = bottom, dy = dy) {
-        this@sliceRisen.drawContent()
+        drawSlice()
     }
 }
 
@@ -2430,70 +2506,76 @@ internal fun isRowVisibleInTopFadeMask(
     ) > TOP_FADE_MIN_ALPHA
 }
 
-private fun Modifier.lyricsTopFadeEdge(
+private fun Modifier.lyricRowTopFadeMask(
+    index: Int,
     listState: LazyListState,
     topMaskHeight: Dp = LYRICS_TOP_MASK_HEIGHT,
     topFadePx: Float,
     bottomFadePx: Float,
     topClearPx: Float,
+    staggerYProvider: () -> Float = { 0f },
 ): Modifier = drawWithCache {
     val widthPx = size.width
     val heightPx = size.height
-    val maskPx = topMaskHeight.toPx().roundToInt().toFloat()
-        .coerceIn(0f, (heightPx * 0.5f).coerceAtLeast(0f))
+    val maskPx = topMaskHeight.toPx().roundToInt().toFloat().coerceAtLeast(0f)
     val glowRoomPx = GLOW_ROOM.toPx()
     val paint = Paint()
-    val topBounds = Rect(0f, 0f, widthPx, maskPx)
-    val topBrush = if (maskPx > 0f) {
-        Brush.verticalGradient(*LYRICS_TOP_MASK_STOPS, startY = 0f, endY = maskPx)
-    } else {
-        null
-    }
 
     onDrawWithContent {
-        if (topBrush == null || widthPx <= 0f || heightPx <= 0f) {
+        if (maskPx <= 0f || widthPx <= 0f || heightPx <= 0f) {
             drawContent()
             return@onDrawWithContent
         }
         val layoutInfo = listState.layoutInfo
-        val viewportHeight = layoutInfo.viewportSize.height.toFloat()
-        val visibleItems = layoutInfo.visibleItemsInfo
-        var fadeTop = false
-        for (i in visibleItems.indices) {
-            val item = visibleItems[i]
-            val itemTop = (item.offset - layoutInfo.viewportStartOffset).toFloat()
-            if (itemTop >= (maskPx - glowRoomPx).coerceAtLeast(0f)) break
-            if (isRowVisibleInTopFadeMask(
-                    itemTopPx = itemTop,
-                    itemSizePx = item.size.toFloat(),
-                    viewportHeightPx = viewportHeight,
-                    topMaskPx = maskPx,
-                    topFadePx = topFadePx,
-                    bottomFadePx = bottomFadePx,
-                    topClearPx = topClearPx,
-                    glowRoomPx = glowRoomPx,
-                )
-            ) {
-                fadeTop = true
-                break
-            }
-        }
-        if (!fadeTop) {
+        val item = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+        if (item == null) {
             drawContent()
             return@onDrawWithContent
         }
-        if (heightPx > maskPx) {
-            clipRect(left = 0f, top = maskPx, right = widthPx, bottom = heightPx) {
+        val itemTopPx = (item.offset - layoutInfo.viewportStartOffset).toFloat()
+        val staggerY = staggerYProvider()
+        val visualTopPx = itemTopPx + staggerY
+        if (!isRowVisibleInTopFadeMask(
+                itemTopPx = visualTopPx,
+                itemSizePx = item.size.toFloat(),
+                viewportHeightPx = layoutInfo.viewportSize.height.toFloat(),
+                topMaskPx = maskPx,
+                topFadePx = topFadePx,
+                bottomFadePx = bottomFadePx,
+                topClearPx = topClearPx,
+                glowRoomPx = glowRoomPx,
+            )
+        ) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        val localTop = -itemTopPx
+        val localMaskBottom = maskPx - itemTopPx
+        val drawMinY = minOf(0f, staggerY)
+        val drawMaxY = maxOf(heightPx, heightPx + staggerY)
+        val bandTop = localTop.coerceAtLeast(drawMinY)
+        val bandBottom = localMaskBottom.coerceAtMost(drawMaxY)
+        if (bandBottom <= bandTop) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        if (drawMaxY > bandBottom) {
+            clipRect(left = 0f, top = bandBottom, right = widthPx, bottom = drawMaxY) {
                 this@onDrawWithContent.drawContent()
             }
         }
-        clipRect(left = 0f, top = 0f, right = widthPx, bottom = maskPx) {
-            drawContext.canvas.withSaveLayer(topBounds, paint) {
+        val topBrush = Brush.verticalGradient(
+            *LYRICS_TOP_MASK_STOPS,
+            startY = localTop,
+            endY = localMaskBottom,
+        )
+        clipRect(left = 0f, top = bandTop, right = widthPx, bottom = bandBottom) {
+            drawContext.canvas.withSaveLayer(Rect(0f, bandTop, widthPx, bandBottom), paint) {
                 this@onDrawWithContent.drawContent()
                 drawRect(
                     brush = topBrush,
-                    topLeft = Offset.Zero,
-                    size = Size(widthPx, maskPx),
+                    topLeft = Offset(0f, bandTop),
+                    size = Size(widthPx, bandBottom - bandTop),
                     blendMode = BlendMode.DstIn,
                 )
             }
@@ -2577,15 +2659,15 @@ internal fun LyricsPanel(
     // panel into lanes for it would just be a narrower panel.
     val duet = remember(lines) { lines.any { it.alignment == LyricAlignment.End } }
 
-    val activeRows by remember(lines, isSynced) {
+    val activeRowsState = remember(lines, isSynced) {
         derivedStateOf {
             if (!isSynced) emptyList() else activeLyricRows(lines, clock.longValue)
         }
     }
     // The earliest unfinished *lead* vocal owns the scroll anchor, so a
     // trailing background echo (`x-bg`) keeps its row highlighted via
-    // [activeRows] without holding the list back once the next lead line begins.
-    val scrollLine by remember(lines, isSynced) {
+    // [activeRowsState] without holding the list back once the next lead line begins.
+    val scrollLineState = remember(lines, isSynced) {
         derivedStateOf {
             if (!isSynced) -1 else leadScrollAnchorRow(lines, clock.longValue)
         }
@@ -2595,9 +2677,9 @@ internal fun LyricsPanel(
     // already being sung by the time it settles, and you read it late. Started
     // during the run-up instead, the words are under your eye when they land.
     //
-    // Kept apart from [scrollLine] on purpose: this leads, and the sweep must
+    // Kept apart from [scrollLineState] on purpose: this leads, and the sweep must
     // not. Everything lit by the clock still goes through the real one.
-    val leadLine by remember(lines, isSynced) {
+    val leadLineState = remember(lines, isSynced) {
         derivedStateOf {
             if (!isSynced) {
                 -1
@@ -2610,7 +2692,12 @@ internal fun LyricsPanel(
     // What the stack arranges itself around. The outgoing line starts dimming
     // as the panel leaves it rather than when its last word ends, so the dim,
     // the blur and the movement are one gesture.
-    val focusLine = if (leadLine >= 0) leadLine else scrollLine
+    val focusLineState = remember(leadLineState, scrollLineState) {
+        derivedStateOf {
+            val lead = leadLineState.value
+            if (lead >= 0) lead else scrollLineState.value
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }.collect(onScrollingChange)
@@ -2647,6 +2734,7 @@ internal fun LyricsPanel(
     val topEdgeFadePx = with(edgeDensity) { LYRICS_TOP_EDGE_FADE.toPx() }
     val topEdgeClearPx = with(edgeDensity) { LYRICS_TOP_EDGE_CLEAR.toPx() }
     val bottomEdgeFadePx = with(edgeDensity) { LYRICS_BOTTOM_EDGE_FADE.toPx() }
+    val maxStaggerPx = with(edgeDensity) { MAX_STAGGER_DELTA.toPx() }
 
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
@@ -2678,10 +2766,10 @@ internal fun LyricsPanel(
         onHide = onHideControls,
     )
 
-    val currentLine by rememberUpdatedState(focusLine)
-    val activeOnScreen by remember(listState) {
+    val activeOnScreen by remember(listState, focusLineState) {
         derivedStateOf {
-            listState.layoutInfo.visibleItemsInfo.any { it.index == currentLine }
+            val target = focusLineState.value
+            listState.layoutInfo.visibleItemsInfo.any { it.index == target }
         }
     }
     // Paused, there is no song to follow back to, so a hand scroll should sit
@@ -2704,15 +2792,17 @@ internal fun LyricsPanel(
     // behind it should be running. Held as a plain value plus a frame clock
     // rather than an animation per row: sixty rows each with their own
     // Animatable is sixty animations to start and stop on every handover.
-    var run by remember(lines) { mutableStateOf(ScrollRun(0, 0f, LYRIC_SETTLE_MS)) }
+    val runState = remember(lines) { mutableStateOf(ScrollRun(0, 0f, LYRIC_SETTLE_MS)) }
     val since = remember(lines) { mutableFloatStateOf(0f) }
-    LaunchedEffect(run.id) {
-        if (run.id == 0) return@LaunchedEffect
-        animate(
-            initialValue = 0f,
-            targetValue = run.spanMs,
-            animationSpec = tween(run.spanMs.toInt(), easing = LinearEasing),
-        ) { value, _ -> since.floatValue = value }
+    LaunchedEffect(lines) {
+        snapshotFlow { runState.value }.collectLatest { currentRun ->
+            if (currentRun.id == 0) return@collectLatest
+            animate(
+                initialValue = 0f,
+                targetValue = currentRun.spanMs,
+                animationSpec = tween(currentRun.spanMs.toInt(), easing = LinearEasing),
+            ) { value, _ -> since.floatValue = value }
+        }
     }
     // Keyed to the track, not to [lines]: toggling the translation replaces
     // every line while the reader's place in the song is unchanged, and a reset
@@ -2740,10 +2830,10 @@ internal fun LyricsPanel(
     // browse on their own terms.
     // A newer line replaces an unfinished automatic scroll. Only a user's
     // browsing gesture should suspend following, not our own animation.
-    LaunchedEffect(focusLine, browsing, controlsOpen, active) {
-        if (active && isSynced && !browsing &&
-            focusLine >= 0 && focusLine in lines.indices
-        ) {
+    LaunchedEffect(lines, isSynced, browsing, controlsOpen, active, centered) {
+        if (!active || !isSynced || browsing) return@LaunchedEffect
+        snapshotFlow { focusLineState.value }.collectLatest { focusLine ->
+            if (focusLine < 0 || focusLine !in lines.indices) return@collectLatest
             // Centred, the top padding is half the viewport, and it only exists
             // a frame after the viewport does. Placing against the frame before
             // it lands would leave the line that whole padding off centre.
@@ -2770,7 +2860,7 @@ internal fun LyricsPanel(
                 // ease-in lag and settles smoothly on consecutive handovers.
                 visible != null -> {
                     val distance = (visible.offset - focusOffset(visible.size)).toFloat()
-                    run = ScrollRun(run.id + 1, distance, LYRIC_SCROLL_SETTLE_MS)
+                    runState.value = ScrollRun(runState.value.id + 1, distance, LYRIC_SCROLL_SETTLE_MS)
                     listState.animateScrollBy(
                         value = distance,
                         animationSpec = LYRIC_SCROLL_SPRING,
@@ -2826,13 +2916,7 @@ internal fun LyricsPanel(
             // the list — and picking leaves them nothing at all: the gesture
             // below takes taps at the initial pass, so while a pick is open it
             // would swallow every choice before the row ever saw it.
-            .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
-            .lyricsTopFadeEdge(
-                listState = listState,
-                topFadePx = topEdgeFadePx,
-                bottomFadePx = bottomEdgeFadePx,
-                topClearPx = topEdgeClearPx,
-            ),
+            .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap),
         // Each row carries GLOW_ROOM of its own inset for the halo, so the
         // list hands that much back — otherwise the lines would sit a glow's
         // width further apart and further in than they used to.
@@ -2856,6 +2940,13 @@ internal fun LyricsPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .lyricRowTopFadeMask(
+                            index = index,
+                            listState = listState,
+                            topFadePx = topEdgeFadePx,
+                            bottomFadePx = bottomEdgeFadePx,
+                            topClearPx = topEdgeClearPx,
+                        )
                         .graphicsLayer {
                             alpha = listState.layoutInfo.edgeAlphaFor(
                                 index = index,
@@ -2863,6 +2954,7 @@ internal fun LyricsPanel(
                                 bottomFadePx = bottomEdgeFadePx,
                                 topClearPx = topEdgeClearPx,
                             )
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
                         }
                         .padding(top = if (index == 0) 6.dp else 24.dp, bottom = 8.dp)
                         .padding(horizontal = GLOW_ROOM),
@@ -2892,27 +2984,24 @@ internal fun LyricsPanel(
                 return@itemsIndexed
             }
 
-            // Off the line being sung, not off the line the panel is heading
-            // for. Brightness is what says "these are the words right now", so
-            // it cannot run ahead of them — on a source with no word timings
-            // there is no sweep behind it to keep the sung line lit, and it
-            // read as dim while it was still being sung.
-            val offset = if (scrollLine < 0) 0 else index - scrollLine
-            val distance = abs(offset)
-            val isActive = isSynced && index in activeRows
-            // Symmetric either side of the playing line, and shallow: the two
-            // rows around it stay readable so you can follow back over what was
-            // just sung as well as ahead, and everything past that recedes to
-            // the same floor rather than fading to nothing.
-            val targetAlpha = when {
-                !isSynced -> 0.95f
-                isActive -> 1f
-                // Reading by hand is not following along: the stack flattens
-                // to one brightness so no row is being pointed at.
-                browsing -> BROWSING_ALPHA
-                else -> lyricFalloffAlpha(distance, centerFocus)
-            }
             if (line.isGap) {
+                val isActive by remember(index, isSynced, activeRowsState) {
+                    derivedStateOf { isSynced && index in activeRowsState.value }
+                }
+                val targetAlpha by remember(index, isSynced, browsing, centerFocus, activeRowsState, scrollLineState) {
+                    derivedStateOf {
+                        when {
+                            !isSynced -> 0.95f
+                            index in activeRowsState.value -> 1f
+                            browsing -> BROWSING_ALPHA
+                            else -> {
+                                val s = scrollLineState.value
+                                val distance = abs(if (s < 0) 0 else index - s)
+                                lyricFalloffAlpha(distance, centerFocus)
+                            }
+                        }
+                    }
+                }
                 val lineAlphaState = animateFloatAsState(
                     targetValue = targetAlpha,
                     animationSpec = tween(
@@ -2956,7 +3045,14 @@ internal fun LyricsPanel(
                     contentAlignment = Alignment.CenterStart,
                     modifier = Modifier
                         .height((GAP_ROW_HEIGHT + GAP_ROW_SPACING) * swell)
-                        .clipToBounds(),
+                        .clipToBounds()
+                        .lyricRowTopFadeMask(
+                            index = index,
+                            listState = listState,
+                            topFadePx = topEdgeFadePx,
+                            bottomFadePx = bottomEdgeFadePx,
+                            topClearPx = topEdgeClearPx,
+                        ),
                 ) {
                 Box(
                     modifier = Modifier
@@ -2984,6 +3080,7 @@ internal fun LyricsPanel(
                                     bottomFadePx = bottomEdgeFadePx,
                                     topClearPx = topEdgeClearPx,
                                 )
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
                         }
                         .drawBehind {
                             // Read here rather than in composition: the fill
@@ -3011,300 +3108,482 @@ internal fun LyricsPanel(
                 )
                 }
             } else {
-                val alignEnd = duet && line.alignment == LyricAlignment.End
-                val style = lyricPanelTextStyle(
-                    base = if (isSynced) {
-                        MaterialTheme.typography.headlineLarge
-                    } else {
-                        MaterialTheme.typography.headlineMedium
-                    },
+                LyricRowItem(
+                    index = index,
+                    line = line,
+                    trackKey = trackKey,
                     isSynced = isSynced,
-                    alignEnd = alignEnd,
+                    duet = duet,
+                    browsing = browsing,
+                    picking = picking,
+                    isPicked = index in picked,
+                    canPick = canPick,
+                    centerFocus = centerFocus,
+                    glowing = glowing,
+                    blurEnabled = blurEnabled,
+                    reduceAnimation = reduceAnimation,
+                    clock = clock,
+                    scrollLineState = scrollLineState,
+                    activeRowsState = activeRowsState,
+                    focusLineState = focusLineState,
+                    runState = runState,
+                    since = since,
+                    listState = listState,
+                    subReveal = subReveal,
+                    blurCache = blurCache,
+                    glowCache = glowCache,
+                    textMeasurer = textMeasurer,
+                    translationProgress = translationProgress,
+                    topEdgeFadePx = topEdgeFadePx,
+                    bottomEdgeFadePx = bottomEdgeFadePx,
+                    topEdgeClearPx = topEdgeClearPx,
+                    maxStaggerPx = maxStaggerPx,
+                    onSeekToLine = onSeekToLine,
+                    onPickLine = onPickLine,
+                    onTogglePick = onTogglePick,
                 )
-                // The stack sits fractionally back and the playing line comes
-                // forward to meet you, rather than the playing line swelling
-                // past the others — a smaller move, and one that doesn't push
-                // the type around the line it hands over to.
-                //
-                // Anchored to the left edge, so the words don't slide sideways
-                // under the highlight; scaling about the centre would fight the
-                // sweep. A row under a finger dips, the way a button does.
-                // Behind the panel's focus, so the words close up to full
-                // brightness as it leaves rather than when the last syllable
-                // lands — the dim, the blur and the movement together.
-                val sung = offset < 0
-                // Rows behind the one being scrolled to are the ones that
-                // fan out; the ones it is moving away from arrive together.
-                val behind = if (run.delta >= 0f) index - focusLine else focusLine - index
-                val staggerDelay = behind.coerceIn(0, STAGGER_STEPS) * STAGGER_STEP_MS
-                val interaction = remember { MutableInteractionSource() }
-                val pressed by interaction.collectIsPressedAsState()
-                val targetScale = lyricRowTargetScale(
-                    isActive = isActive,
-                    pressed = pressed,
-                )
-                val targetBlurDp = lyricPastLineTargetBlurDp(
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LyricRowItem(
+    index: Int,
+    line: LyricLine,
+    trackKey: String,
+    isSynced: Boolean,
+    duet: Boolean,
+    browsing: Boolean,
+    picking: Boolean,
+    isPicked: Boolean,
+    canPick: Boolean,
+    centerFocus: Boolean,
+    glowing: Boolean,
+    blurEnabled: Boolean,
+    reduceAnimation: Boolean,
+    clock: MutableLongState,
+    scrollLineState: State<Int>,
+    activeRowsState: State<List<Int>>,
+    focusLineState: State<Int>,
+    runState: State<ScrollRun>,
+    since: State<Float>,
+    listState: LazyListState,
+    subReveal: SubLyricsReveal,
+    blurCache: LyricBlurCache,
+    glowCache: LyricGlowCache,
+    textMeasurer: TextMeasurer,
+    translationProgress: State<Float>?,
+    topEdgeFadePx: Float,
+    bottomEdgeFadePx: Float,
+    topEdgeClearPx: Float,
+    maxStaggerPx: Float,
+    onSeekToLine: (Long) -> Unit,
+    onPickLine: (Int) -> Unit,
+    onTogglePick: (Int) -> Unit,
+) {
+    val isActive by remember(index, isSynced, activeRowsState) {
+        derivedStateOf { isSynced && index in activeRowsState.value }
+    }
+    // Behind the panel's focus, so the words close up to full brightness as it
+    // leaves rather than when the last syllable lands — the dim, the blur and
+    // the movement together.
+    val sung by remember(index, scrollLineState) {
+        derivedStateOf {
+            val s = scrollLineState.value
+            s >= 0 && index < s
+        }
+    }
+    val alignEnd = duet && line.alignment == LyricAlignment.End
+    val style = lyricPanelTextStyle(
+        base = if (isSynced) {
+            MaterialTheme.typography.headlineLarge
+        } else {
+            MaterialTheme.typography.headlineMedium
+        },
+        isSynced = isSynced,
+        alignEnd = alignEnd,
+    )
+    val interaction = remember { MutableInteractionSource() }
+    val pressedState = interaction.collectIsPressedAsState()
+    val alphaSettleMs = if (reduceAnimation) 0 else LYRIC_SETTLE_MS
+    val scaleSettleMs = if (reduceAnimation) 0 else LYRIC_PRESS_SCALE_MS
+    val lookState = remember(trackKey) {
+        Snapshot.withoutReadObservation {
+            val s = scrollLineState.value
+            val offset = if (s < 0) 0 else index - s
+            val distance = abs(offset)
+            val activeNow = isSynced && index in activeRowsState.value
+            val targetAlpha = when {
+                !isSynced -> 0.95f
+                activeNow -> 1f
+                browsing -> BROWSING_ALPHA
+                else -> lyricFalloffAlpha(distance, centerFocus)
+            }
+            LyricRowLookState(
+                LyricRowLook(
+                    alpha = targetAlpha,
+                    scale = lyricRowTargetScale(isActive = activeNow, pressed = pressedState.value),
+                    blurDp = lyricPastLineTargetBlurDp(
+                        isSynced = isSynced,
+                        isPast = offset < 0,
+                        isActive = activeNow,
+                        browsing = browsing,
+                        blurEnabled = blurEnabled,
+                    ),
+                ),
+            )
+        }
+    }
+    LaunchedEffect(
+        lookState,
+        index,
+        isSynced,
+        browsing,
+        blurEnabled,
+        centerFocus,
+        alphaSettleMs,
+        scaleSettleMs,
+    ) {
+        snapshotFlow {
+            val s = scrollLineState.value
+            val offset = if (s < 0) 0 else index - s
+            val distance = abs(offset)
+            val activeNow = isSynced && index in activeRowsState.value
+            val targetAlpha = when {
+                !isSynced -> 0.95f
+                activeNow -> 1f
+                // Reading by hand is not following along: the stack flattens
+                // to one brightness so no row is being pointed at.
+                browsing -> BROWSING_ALPHA
+                else -> lyricFalloffAlpha(distance, centerFocus)
+            }
+            LyricRowLook(
+                alpha = targetAlpha,
+                scale = lyricRowTargetScale(isActive = activeNow, pressed = pressedState.value),
+                blurDp = lyricPastLineTargetBlurDp(
                     isSynced = isSynced,
-                    isPast = sung,
-                    isActive = isActive,
+                    isPast = offset < 0,
+                    isActive = activeNow,
                     browsing = browsing,
                     blurEnabled = blurEnabled,
+                ),
+            )
+        }.collectLatest { target ->
+            if (alphaSettleMs <= 0 && scaleSettleMs <= 0) {
+                lookState.snapTo(target)
+            } else {
+                lookState.animateTo(target, alphaSettleMs, scaleSettleMs)
+            }
+        }
+    }
+    // Apple's bloom on the line being sung. Only animate on lines
+    // that actually hold a GrowingWord, and defer alpha reads to draw.
+    val hasGrowingWords = remember(line) { line.growingWords.isNotEmpty() }
+    val glowState = if (hasGrowingWords && glowing) {
+        animateFloatAsState(
+            targetValue = if (isActive) GLOW_ALPHA else 0f,
+            animationSpec = tween(durationMillis = 420),
+            label = "lyricGlow",
+        )
+    } else {
+        null
+    }
+    val glowPrewarmReady by remember(index, scrollLineState, isActive, glowing) {
+        derivedStateOf {
+            if (!glowing) false
+            else if (isActive) true
+            else {
+                val s = scrollLineState.value
+                abs(if (s < 0) 0 else index - s) <= 2
+            }
+        }
+    }
+    val rowStaggerY: () -> Float = {
+        val currentRun = runState.value
+        computeRowStaggerY(
+            index = index,
+            focusLine = focusLineState.value,
+            runDelta = currentRun.delta,
+            runSpanMs = currentRun.spanMs,
+            elapsedMs = since.value,
+            maxStaggerPx = maxStaggerPx,
+        )
+    }
+    // No width held back for the swell any more: nothing draws past
+    // its own bounds now that the playing line tops out at 1, so the
+    // text gets the full column and wraps where the panel does.
+    val shape = Modifier
+        .fillMaxWidth()
+        // The lane the other voice sings in, kept clear. Applied
+        // before the layers below so the row scales about the edge
+        // it is actually written from, and kept outside the row layer
+        // so outer ModulateAlpha never double-modulates the DstIn mask.
+        .padding(
+            start = if (duet && alignEnd) DUET_LANE else 0.dp,
+            end = if (duet && !alignEnd) DUET_LANE else 0.dp,
+        )
+        .lyricRowTopFadeMask(
+            index = index,
+            listState = listState,
+            topFadePx = topEdgeFadePx,
+            bottomFadePx = bottomEdgeFadePx,
+            topClearPx = topEdgeClearPx,
+            staggerYProvider = rowStaggerY,
+        )
+        .graphicsLayer {
+            val s = lookState.scale
+            scaleX = s
+            scaleY = s
+            transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
+            // Held back gently against the critically-damped list
+            // scroll using the exact same spring progress curve, so
+            // trailing lines glide monotonically upward without an
+            // initial downward snap or stretched rubber-band feel.
+            val staggerY = rowStaggerY()
+            translationY = staggerY
+            val rowAlpha = lookState.alpha * listState.layoutInfo.edgeAlphaFor(
+                index = index,
+                topFadePx = topEdgeFadePx,
+                bottomFadePx = bottomEdgeFadePx,
+                topClearPx = topEdgeClearPx,
+                extraTranslationY = staggerY,
+            )
+            alpha = rowAlpha
+            val effect = if (rowAlpha > TOP_FADE_MIN_ALPHA) {
+                blurCache.effectFor(lookState.blurDp)
+            } else {
+                null
+            }
+            renderEffect = effect
+            compositingStrategy = if (effect != null || picking) {
+                CompositingStrategy.Auto
+            } else {
+                CompositingStrategy.ModulateAlpha
+            }
+        }
+        .clip(RoundedCornerShape(10.dp))
+        // The chosen lines are marked on the row itself rather
+        // than with a mark beside it: a lane down the side would
+        // have to be reserved for every line whether or not
+        // anybody was picking, and this panel is words from edge
+        // to edge. Everything else dims a little instead, so what
+        // is picked is read against what isn't.
+        .background(
+            when {
+                isPicked -> Color.White.copy(alpha = 0.16f)
+                picking -> Color.White.copy(alpha = 0.05f)
+                else -> Color.Transparent
+            },
+        )
+        // A combined click because long-press is the way in: a list
+        // of words gives no sign that pressing one does anything
+        // beyond seeking, so the gesture has to be discoverable
+        // from the header's link as well. Enabled only when there
+        // is something to do — seek when the source stamps its
+        // lines, choose while picking — so an unsynced row still
+        // passes taps through to the panel behind it.
+        .then(
+            if (canPick) {
+                Modifier.combinedClickable(
+                    enabled = picking || isSynced,
+                    interactionSource = interaction,
+                    indication = LocalIndication.current,
+                    onLongClick = { onPickLine(index) },
+                    onClick = {
+                        if (picking) {
+                            onTogglePick(index)
+                        } else {
+                            onSeekToLine(line.timeMs)
+                        }
+                    },
                 )
-                val lookTarget = LyricRowLook(
-                    alpha = targetAlpha,
-                    scale = targetScale,
-                    blurDp = targetBlurDp,
-                )
-                val lookState = remember(trackKey) { LyricRowLookState(lookTarget) }
-                val alphaSettleMs = if (reduceAnimation) 0 else LYRIC_SETTLE_MS
-                val scaleSettleMs = if (reduceAnimation) 0 else LYRIC_PRESS_SCALE_MS
-                LaunchedEffect(lookState, lookTarget, alphaSettleMs, scaleSettleMs) {
-                    if (alphaSettleMs <= 0 && scaleSettleMs <= 0) {
-                        lookState.snapTo(lookTarget)
-                    } else {
-                        lookState.animateTo(lookTarget, alphaSettleMs, scaleSettleMs)
-                    }
-                }
-                // Apple's bloom on the line being sung. Only animate on lines
-                // that actually hold a GrowingWord, and defer alpha reads to draw.
-                val hasGrowingWords = remember(line) { line.growingWords.isNotEmpty() }
-                val glowState = if (hasGrowingWords && glowing) {
-                    animateFloatAsState(
-                        targetValue = if (isActive) GLOW_ALPHA else 0f,
-                        animationSpec = tween(durationMillis = 420),
-                        label = "lyricGlow",
-                    )
+            } else {
+                // Where a card cannot be made there is nothing to
+                // pick, and a long press that did nothing would be
+                // the only sign of it — so the row keeps the plain
+                // tap it has always had.
+                Modifier.clickable(
+                    enabled = isSynced,
+                    interactionSource = interaction,
+                    indication = LocalIndication.current,
+                ) { onSeekToLine(line.timeMs) }
+            },
+        )
+    // Lead and answering vocal are one row: they are one line of
+    // the song, they scale and dim together, and tapping either
+    // seeks to the same place.
+    val sub = subReveal.lines?.getOrNull(index)
+    val subStyle = style.copy(
+        fontSize = SUB_LYRIC_FONT_SIZE,
+        lineHeight = SUB_LYRIC_LINE_HEIGHT,
+        fontWeight = FontWeight.Bold,
+    )
+    // The answering voice is only on screen while it is being sung,
+    // the way Apple Music keeps it: it opens on its own clock, just
+    // ahead of its first word, and folds away once its last one is
+    // done — not with the lead, which it routinely enters halfway
+    // through and outlasts. Left open on every row, a verse of
+    // echoes read as two lyrics interleaved.
+    //
+    // A backing line with text but no timings of its own has no
+    // clock to open on, so it borrows the lead's.
+    //
+    // A row the panel has already left waits for the scroll in
+    // flight to land before it closes. Until then it can still be
+    // the row the list measures from, and a row shrinking there drags
+    // everything below it up with it: the line being scrolled to
+    // overshoots by exactly what folded away. Once the move has
+    // landed it is above the line the list hangs from, and closing
+    // there only draws the rows above together.
+    val backingOpen = line.background?.let { backing ->
+        val wanted by remember(backing, clock, index, isSynced, picking, isActive, focusLineState) {
+            derivedStateOf {
+                if (!isSynced || picking) {
+                    true
+                } else if (backing.isWordSynced) {
+                    val now = clock.longValue
+                    now >= backing.timeMs - BACKING_LEAD_MS && now < backing.endMs
                 } else {
-                    null
+                    isActive || index == focusLineState.value
                 }
-                // No width held back for the swell any more: nothing draws past
-                // its own bounds now that the playing line tops out at 1, so the
-                // text gets the full column and wraps where the panel does.
-                val shape = Modifier
-                    .fillMaxWidth()
-                    // The lane the other voice sings in, kept clear. Applied
-                    // before the layer below so the row scales about the edge
-                    // it is actually written from.
-                    .padding(
-                        start = if (duet && alignEnd) DUET_LANE else 0.dp,
-                        end = if (duet && !alignEnd) DUET_LANE else 0.dp,
-                    )
-                    .graphicsLayer {
-                        val s = lookState.scale
-                        scaleX = s
-                        scaleY = s
-                        transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
-                        // Held back gently against the critically-damped list
-                        // scroll using the exact same spring progress curve, so
-                        // trailing lines glide monotonically upward without an
-                        // initial downward snap or stretched rubber-band feel.
-                        val staggerY = if (staggerDelay <= 0f) {
-                            0f
-                        } else {
-                            val elapsed = since.floatValue
-                            if (elapsed >= run.spanMs) {
-                                0f
-                            } else {
-                                val maxStaggerPx = MAX_STAGGER_DELTA.toPx()
-                                val cappedDelta = run.delta.coerceIn(-maxStaggerPx, maxStaggerPx)
-                                cappedDelta * STAGGER_STRENGTH * (
-                                    lyricSpringProgress(elapsed) -
-                                        lyricSpringProgress(elapsed - staggerDelay)
-                                    )
-                            }
-                        }
-                        translationY = staggerY
-                        val rowAlpha = lookState.alpha * listState.layoutInfo.edgeAlphaFor(
-                            index = index,
-                            topFadePx = topEdgeFadePx,
-                            bottomFadePx = bottomEdgeFadePx,
-                            topClearPx = topEdgeClearPx,
-                            extraTranslationY = staggerY,
-                        )
-                        alpha = rowAlpha
-                        renderEffect = if (rowAlpha > TOP_FADE_MIN_ALPHA) {
-                            blurCache.effectFor(lookState.blurDp)
-                        } else {
-                            null
-                        }
-                    }
-                    .clip(RoundedCornerShape(10.dp))
-                    // The chosen lines are marked on the row itself rather
-                    // than with a mark beside it: a lane down the side would
-                    // have to be reserved for every line whether or not
-                    // anybody was picking, and this panel is words from edge
-                    // to edge. Everything else dims a little instead, so what
-                    // is picked is read against what isn't.
-                    .background(
-                        when {
-                            index in picked -> Color.White.copy(alpha = 0.16f)
-                            picking -> Color.White.copy(alpha = 0.05f)
-                            else -> Color.Transparent
-                        },
-                    )
-                    // A combined click because long-press is the way in: a list
-                    // of words gives no sign that pressing one does anything
-                    // beyond seeking, so the gesture has to be discoverable
-                    // from the header's link as well. Enabled only when there
-                    // is something to do — seek when the source stamps its
-                    // lines, choose while picking — so an unsynced row still
-                    // passes taps through to the panel behind it.
-                    .then(
-                        if (canPick) {
-                            Modifier.combinedClickable(
-                                enabled = picking || isSynced,
-                                interactionSource = interaction,
-                                indication = LocalIndication.current,
-                                onLongClick = { onPickLine(index) },
-                                onClick = {
-                                    if (picking) {
-                                        onTogglePick(index)
-                                    } else {
-                                        onSeekToLine(line.timeMs)
-                                    }
-                                },
-                            )
-                        } else {
-                            // Where a card cannot be made there is nothing to
-                            // pick, and a long press that did nothing would be
-                            // the only sign of it — so the row keeps the plain
-                            // tap it has always had.
-                            Modifier.clickable(
-                                enabled = isSynced,
-                                interactionSource = interaction,
-                                indication = LocalIndication.current,
-                            ) { onSeekToLine(line.timeMs) }
-                        },
-                    )
-                // Lead and answering vocal are one row: they are one line of
-                // the song, they scale and dim together, and tapping either
-                // seeks to the same place.
-                val sub = subReveal.lines?.getOrNull(index)
-                val subStyle = style.copy(
-                    fontSize = SUB_LYRIC_FONT_SIZE,
-                    lineHeight = SUB_LYRIC_LINE_HEIGHT,
-                    fontWeight = FontWeight.Bold,
+            }
+        }
+        animateFloatAsState(
+            targetValue = if (wanted) 1f else 0f,
+            animationSpec = when {
+                reduceAnimation -> tween(0)
+                wanted -> tween(BACKING_OPEN_MS, easing = LYRIC_EASING)
+                else -> tween(
+                    BACKING_CLOSE_MS,
+                    delayMillis = Snapshot.withoutReadObservation {
+                        if (index < focusLineState.value) runState.value.durationMs else 0
+                    },
+                    easing = FastOutSlowInEasing,
                 )
-                // The answering voice is only on screen while it is being sung,
-                // the way Apple Music keeps it: it opens on its own clock, just
-                // ahead of its first word, and folds away once its last one is
-                // done — not with the lead, which it routinely enters halfway
-                // through and outlasts. Left open on every row, a verse of
-                // echoes read as two lyrics interleaved.
-                //
-                // A backing line with text but no timings of its own has no
-                // clock to open on, so it borrows the lead's.
-                //
-                // A row the panel has already left waits for the scroll in
-                // flight to land before it closes. Until then it can still be
-                // the row the list measures from, and a row shrinking there drags
-                // everything below it up with it: the line being scrolled to
-                // overshoots by exactly what folded away. Once the move has
-                // landed it is above the line the list hangs from, and closing
-                // there only draws the rows above together.
-                val backingOpen = line.background?.let { backing ->
-                    val due by remember(backing, clock) {
-                        derivedStateOf {
-                            val now = clock.longValue
-                            now >= backing.timeMs - BACKING_LEAD_MS && now < backing.endMs
-                        }
-                    }
-                    val wanted = !isSynced || picking || if (backing.isWordSynced) {
-                        due
-                    } else {
-                        isActive || index == focusLine
-                    }
-                    animateFloatAsState(
-                        targetValue = if (wanted) 1f else 0f,
-                        animationSpec = when {
-                            reduceAnimation -> tween(0)
-                            wanted -> tween(BACKING_OPEN_MS, easing = LYRIC_EASING)
-                            else -> tween(
-                                BACKING_CLOSE_MS,
-                                delayMillis = if (index < focusLine) run.durationMs else 0,
-                                easing = FastOutSlowInEasing,
-                            )
+            },
+            label = "backingOpen",
+        )
+    }
+    val particleNearFocus by remember(index, isSynced, focusLineState, translationProgress) {
+        derivedStateOf {
+            if (translationProgress == null) false
+            else if (isSynced) abs(index - focusLineState.value) <= 1
+            else index < 4
+        }
+    }
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Column(modifier = shape) {
+            PanelVoice(
+                line = line,
+                clock = clock,
+                style = voiceStyle(style, line.text, alignEnd, duet),
+                isActive = isActive,
+                sung = sung,
+                synced = isSynced,
+                browsing = browsing,
+                picking = picking,
+                showGlow = glowState != null,
+                glowAlpha = { glowState?.value ?: 0f },
+                room = GLOW_ROOM,
+                alignEnd = alignEnd,
+                laneLocked = duet,
+                textMeasurer = textMeasurer,
+                glowCache = glowCache,
+                prewarmGlow = glowState != null && glowPrewarmReady,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            // A line the service handed back unchanged ("falling
+            // down" in a Korean song) gets no second copy of itself.
+            sub?.takeIf { it.text.differsFrom(line.text) }?.let { subLine ->
+                PanelVoice(
+                    line = subLine,
+                    clock = clock,
+                    style = voiceStyle(subStyle, subLine.text, alignEnd, laneLocked = true),
+                    isActive = isActive,
+                    sung = sung,
+                    synced = isSynced,
+                    browsing = browsing,
+                    showGlow = false,
+                    glowAlpha = { 0f },
+                    room = 0.dp,
+                    alignEnd = alignEnd,
+                    laneLocked = true,
+                    rise = false,
+                    textMeasurer = textMeasurer,
+                    glowCache = glowCache,
+                    // Only the rows actually in front of the reader get the
+                    // particle pass. Sixty rows' worth of glyph boxes is a
+                    // layout walk per frame for text nobody is looking at.
+                    translationProgress = translationProgress.takeIf { particleNearFocus },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .revealBelow(subReveal.progress)
+                        // Tucked up into the lead's glow inset so the
+                        // pair reads as one line in two scripts.
+                        .padding(start = GLOW_ROOM, end = GLOW_ROOM, bottom = GLOW_ROOM)
+                        .offset(y = -SUB_LYRIC_TUCK)
+                        .graphicsLayer {
+                            alpha = SUB_LYRIC_ALPHA
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
                         },
-                        label = "backingOpen",
-                    )
-                }
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Column(modifier = shape) {
+                )
+            }
+            line.background?.let { backing ->
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(backingOpen?.let { Modifier.revealBacking(it, alignEnd) } ?: Modifier),
+                ) {
                     PanelVoice(
-                        line = line,
+                        line = backing.withoutBracketPunctuation(),
                         clock = clock,
-                        style = voiceStyle(style, line.text, alignEnd, duet),
+                        style = voiceStyle(style.copy(
+                            fontSize = BACKING_FONT_SIZE,
+                            lineHeight = BACKING_LINE_HEIGHT,
+                        ), backing.text, alignEnd, duet),
                         isActive = isActive,
                         sung = sung,
                         synced = isSynced,
                         browsing = browsing,
-                        picking = picking,
-                        showGlow = glowState != null,
-                        glowAlpha = { glowState?.value ?: 0f },
-                        room = GLOW_ROOM,
+                        // No bloom on the second voice. The glow marks
+                        // what is being sung *at you*; putting it on both
+                        // makes the row read as two equal lines, which is
+                        // the thing this split exists to stop.
+                        showGlow = false,
+                        glowAlpha = { 0f },
+                        room = 0.dp,
                         alignEnd = alignEnd,
                         laneLocked = duet,
+                        rise = false,
                         textMeasurer = textMeasurer,
                         glowCache = glowCache,
-                        prewarmGlow = glowState != null && (isActive || distance <= 2),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    // A line the service handed back unchanged ("falling
-                    // down" in a Korean song) gets no second copy of itself.
-                    sub?.takeIf { it.text.differsFrom(line.text) }?.let { subLine ->
-                        PanelVoice(
-                            line = subLine,
-                            clock = clock,
-                            style = voiceStyle(subStyle, subLine.text, alignEnd, laneLocked = true),
-                            isActive = isActive,
-                            sung = sung,
-                            synced = isSynced,
-                            browsing = browsing,
-                            showGlow = false,
-                            glowAlpha = { 0f },
-                            room = 0.dp,
-                            alignEnd = alignEnd,
-                            laneLocked = true,
-                            rise = false,
-                            textMeasurer = textMeasurer,
-                            glowCache = glowCache,
-                            // Only the rows actually in front of the reader get the
-                            // particle pass. Sixty rows' worth of glyph boxes is a
-                            // layout walk per frame for text nobody is looking at.
-                            translationProgress = translationProgress.takeIf {
-                                if (isSynced) abs(index - focusLine) <= 1 else index < 4
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // No top inset: the lead's own bottom room is
+                            // the gap, which leaves the two voices closer
+                            // to each other than to the rows either side.
+                            .padding(start = GLOW_ROOM, end = GLOW_ROOM, bottom = GLOW_ROOM)
+                            .graphicsLayer {
+                                alpha = BACKING_ALPHA
+                                compositingStrategy = CompositingStrategy.ModulateAlpha
                             },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .revealBelow(subReveal.progress)
-                                // Tucked up into the lead's glow inset so the
-                                // pair reads as one line in two scripts.
-                                .padding(start = GLOW_ROOM, end = GLOW_ROOM, bottom = GLOW_ROOM)
-                                .offset(y = -SUB_LYRIC_TUCK)
-                                .graphicsLayer { alpha = SUB_LYRIC_ALPHA },
-                        )
-                    }
-                    line.background?.let { backing ->
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .then(backingOpen?.let { Modifier.revealBacking(it, alignEnd) } ?: Modifier),
-                        ) {
+                    )
+                    sub?.background
+                        ?.takeIf { it.text.differsFrom(backing.text) }
+                        ?.let { subBacking ->
                             PanelVoice(
-                                line = backing.withoutBracketPunctuation(),
+                                line = subBacking.withoutBracketPunctuation(),
                                 clock = clock,
-                                style = voiceStyle(style.copy(
-                                    fontSize = BACKING_FONT_SIZE,
-                                    lineHeight = BACKING_LINE_HEIGHT,
-                                ), backing.text, alignEnd, duet),
+                                style = voiceStyle(subStyle.copy(
+                                    fontSize = SUB_BACKING_FONT_SIZE,
+                                    lineHeight = SUB_BACKING_LINE_HEIGHT,
+                                ), subBacking.text, alignEnd, duet),
                                 isActive = isActive,
                                 sung = sung,
                                 synced = isSynced,
                                 browsing = browsing,
-                                // No bloom on the second voice. The glow marks
-                                // what is being sung *at you*; putting it on both
-                                // makes the row read as two equal lines, which is
-                                // the thing this split exists to stop.
                                 showGlow = false,
                                 glowAlpha = { 0f },
                                 room = 0.dp,
@@ -3315,45 +3594,15 @@ internal fun LyricsPanel(
                                 glowCache = glowCache,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    // No top inset: the lead's own bottom room is
-                                    // the gap, which leaves the two voices closer
-                                    // to each other than to the rows either side.
+                                    .revealBelow(subReveal.progress)
                                     .padding(start = GLOW_ROOM, end = GLOW_ROOM, bottom = GLOW_ROOM)
-                                    .graphicsLayer { alpha = BACKING_ALPHA },
+                                    .offset(y = -SUB_LYRIC_TUCK)
+                                    .graphicsLayer {
+                                        alpha = BACKING_ALPHA * SUB_LYRIC_ALPHA
+                                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                                    },
                             )
-                            sub?.background
-                                ?.takeIf { it.text.differsFrom(backing.text) }
-                                ?.let { subBacking ->
-                                    PanelVoice(
-                                        line = subBacking.withoutBracketPunctuation(),
-                                        clock = clock,
-                                        style = voiceStyle(subStyle.copy(
-                                            fontSize = SUB_BACKING_FONT_SIZE,
-                                            lineHeight = SUB_BACKING_LINE_HEIGHT,
-                                        ), subBacking.text, alignEnd, duet),
-                                        isActive = isActive,
-                                        sung = sung,
-                                        synced = isSynced,
-                                        browsing = browsing,
-                                        showGlow = false,
-                                        glowAlpha = { 0f },
-                                        room = 0.dp,
-                                        alignEnd = alignEnd,
-                                        laneLocked = duet,
-                                        rise = false,
-                                        textMeasurer = textMeasurer,
-                                        glowCache = glowCache,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .revealBelow(subReveal.progress)
-                                            .padding(start = GLOW_ROOM, end = GLOW_ROOM, bottom = GLOW_ROOM)
-                                            .offset(y = -SUB_LYRIC_TUCK)
-                                            .graphicsLayer { alpha = BACKING_ALPHA * SUB_LYRIC_ALPHA },
-                                    )
-                                }
                         }
-                    }
-                }
                 }
             }
         }
@@ -3457,7 +3706,10 @@ private fun PanelVoice(
             color = Color.White,
             onTextLayout = { layout = it },
             modifier = modifier
-                .graphicsLayer { alpha = litState.value }
+                .graphicsLayer {
+                    alpha = litState.value
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }
                 .lyricParticles(layout, translationProgress, room)
                 .padding(room),
         )
@@ -3728,7 +3980,11 @@ private fun CurrentLyricLine(
         return
     }
 
-    val clock = rememberLyricClock(trackKey, playhead, isPlaying)
+    val hasWordTimings = remember(lines) { hasAnyWordTimings(lines) }
+    val deadlineSchedule = remember(lines, hasWordTimings) {
+        if (!hasWordTimings) buildLyricDeadlineSchedule(lines) else null
+    }
+    val clock = rememberLyricClock(trackKey, playhead, isPlaying, deadlineSchedule = deadlineSchedule)
 
     val index by remember(lines) {
         derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }

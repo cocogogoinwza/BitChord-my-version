@@ -5,6 +5,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.isSpecified
 import com.music.bitchord.data.model.ArtistCredit
@@ -369,6 +371,7 @@ private const val BADGE_SIZE_BUMP = 0.5f
 internal fun PlaybackQualityLabel(
     song: Song,
     isLoading: Boolean,
+    isPlaying: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val wifiQuality by PlayerSettings.audioQualityWifi.collectAsStateWithLifecycle()
@@ -396,6 +399,7 @@ internal fun PlaybackQualityLabel(
         stillRacing = song.videoId in racingLossless,
         losslessRequested = effectiveQuality == AudioQuality.LOSSLESS,
         nerdStats = nerdStats,
+        isPlaying = isPlaying,
         modifier = modifier,
     )
 }
@@ -1758,12 +1762,14 @@ internal fun OutputCaption(
     onOpenOutput: () -> Unit,
     /** Who's in it, before the settings page — see [ListenTogetherMembersSheet]. */
     onOpenMembers: () -> Unit,
+    isPlaying: Boolean = true,
 ) {
     val badge = rememberPartyBadge()
     val outputName = rememberAudioOutputName(accountName)
     val pcs by PlayerPlatform.host.connectOutputs.collectAsStateWithLifecycle()
     val pc = pcs.firstOrNull { it.active }
     val outputFormat by PlayerPlatform.host.outputFormat.collectAsStateWithLifecycle()
+    val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     // The shine means one thing: the DAC has this track to itself, bit-perfect
     // or at the most the DAC can take. Anything weaker — a hi-res stream on a
     // float-capable route — still passes through Android's mixer, which may
@@ -1780,6 +1786,7 @@ internal fun OutputCaption(
     if (!badge.inParty && pc == null && (outputFormat.bitPerfect || outputFormat.dacLimited)) {
         ShimmerText(
             text = outputName,
+            active = isPlaying && !reduceAnimation,
             style = MaterialTheme.typography.labelSmall.copy(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2321,6 +2328,7 @@ private fun LosslessOrStats(
     stillRacing: Boolean,
     losslessRequested: Boolean,
     nerdStats: NerdStats.Snapshot?,
+    isPlaying: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     when {
@@ -2353,6 +2361,7 @@ private fun LosslessOrStats(
             // and the one badge state that is still going to change.
             pulsing = true,
             animated = false,
+            isPlaying = isPlaying,
             modifier = modifier,
         )
         nerdStats?.isLossless == true -> LosslessLabel(
@@ -2364,11 +2373,13 @@ private fun LosslessOrStats(
             // confirmed. It is what makes the badge read as an achievement
             // rather than a label, which only one of these two is.
             animated = true,
+            isPlaying = isPlaying,
             modifier = modifier,
         )
         nerdStats?.isDolbyAtmos == true -> LosslessLabel(
             text = "Dolby Atmos",
             animated = true,
+            isPlaying = isPlaying,
             iconPainter = painterResource(Res.drawable.ic_dolby_atmos),
             modifier = modifier,
         )
@@ -2378,6 +2389,7 @@ private fun LosslessOrStats(
         nerdStats?.isHiQuality == true -> LosslessLabel(
             text = stringResource(Res.string.high_quality),
             animated = false,
+            isPlaying = isPlaying,
             iconPainter = rememberVectorPainter(Icons.Rounded.Headphones),
             // A Material glyph's own size is 24dp; the badge's are drawn small.
             iconSize = 13.dp,
@@ -2398,6 +2410,8 @@ private fun LosslessLabel(
     modifier: Modifier = Modifier,
     /** Fades the whole label in and out, for a state that is still in progress. */
     pulsing: Boolean = false,
+    /** Whether playback is active; keeps badge glints idle while paused. */
+    isPlaying: Boolean = true,
     /** Unspecified draws [iconPainter] at its own size. */
     iconSize: Dp = Dp.Unspecified,
 ) {
@@ -2446,7 +2460,7 @@ private fun LosslessLabel(
         )
         Spacer(Modifier.width(4.dp))
         if (animated) {
-            ShimmerText(text = text)
+            ShimmerText(text = text, active = isPlaying && !reduceAnimation)
         } else {
             Text(
                 text = text,
@@ -2462,13 +2476,16 @@ private fun LosslessLabel(
     }
 }
 
+internal const val SHIMMER_SWEEP_MS = 1_600
+internal const val SHIMMER_REST_MS = 3_400L
+internal const val SHIMMER_INITIAL_DELAY_MS = 1_200L
+
 /**
- * "Lossless", with a highlight band sweeping left to right across it every
- * three seconds — confirmed, not just claimed, so it's worth the shine.
+ * "Lossless", with a highlight glint sweeping left to right across it (~1.6s)
+ * and resting (~3.4s) — confirmed, not just claimed, so it's worth the shine.
  *
- * The band's width is measured off the text itself via [onSizeChanged]
- * rather than assumed, so the sweep always clears the word fully at both
- * ends instead of being sized for whatever length happened to be typical.
+ * Uses [Animatable] + [delay] so zero Choreographer frames run while resting
+ * or paused, and draws in a single `drawText` pass with no offscreen layer.
  *
  * [style] and [baseAlpha] default to the quality badge's own look; the output
  * caption under the transport passes its own so the same sweep can run across
@@ -2478,52 +2495,57 @@ private fun LosslessLabel(
 private fun ShimmerText(
     text: String,
     modifier: Modifier = Modifier,
+    active: Boolean = true,
     style: TextStyle = MaterialTheme.typography.labelMedium.copy(
         fontWeight = FontWeight.Medium,
         fontSize = (MaterialTheme.typography.labelMedium.fontSize.value + BADGE_SIZE_BUMP).sp,
     ),
     baseAlpha: Float = 0.55f,
 ) {
-    val transition = rememberInfiniteTransition(label = "lossless-shimmer")
-    val progress = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "lossless-shimmer-progress",
-    )
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(active) {
+        progress.snapTo(0f)
+        if (!active) return@LaunchedEffect
+        delay(SHIMMER_INITIAL_DELAY_MS)
+        while (true) {
+            progress.snapTo(0f)
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = SHIMMER_SWEEP_MS, easing = LinearEasing),
+            )
+            progress.snapTo(0f)
+            delay(SHIMMER_REST_MS)
+        }
+    }
     val tint = Color.White.copy(alpha = if (LocalPlayerChrome.current) CHROME_FULL_ALPHA else 1f)
     val baseColor = chromeWhite(baseAlpha)
-    // The glyphs are laid out and drawn once, in the plain tint, and the moving
-    // band is painted over them in the draw phase with SrcIn — which keeps the
-    // glyphs' coverage and takes the gradient's colour, the same pixels a
-    // brush in the text style draws. As a brush the band was part of the
-    // style, so every frame of the sweep recomposed the text for the whole
-    // length of a lossless track.
+    var textLayout by remember(text, style) { mutableStateOf<TextLayoutResult?>(null) }
     Text(
         text = text,
         style = style,
-        color = tint,
+        color = baseColor,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
+        onTextLayout = { textLayout = it },
+        modifier = modifier.drawWithContent {
+            val t = progress.value
+            val layout = textLayout
+            if (t <= 0f || t >= 1f || layout == null || size.width <= 0f) {
                 drawContent()
-                val width = size.width
-                val band = width * 0.6f
-                val center = -band + progress.value * (width + 2 * band)
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colorStops = arrayOf(0f to baseColor, 0.5f to tint, 1f to baseColor),
-                        start = Offset(center - band, 0f),
-                        end = Offset(center + band, 0f),
-                    ),
-                    blendMode = BlendMode.SrcIn,
-                )
-            },
+                return@drawWithContent
+            }
+            val width = size.width
+            val band = width * 0.6f
+            val center = -band + t * (width + 2f * band)
+            drawText(
+                textLayoutResult = layout,
+                brush = Brush.linearGradient(
+                    colorStops = arrayOf(0f to baseColor, 0.5f to tint, 1f to baseColor),
+                    start = Offset(center - band, 0f),
+                    end = Offset(center + band, 0f),
+                ),
+            )
+        },
     )
 }
 

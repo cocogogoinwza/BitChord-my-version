@@ -20,9 +20,14 @@ import com.music.bitchord.ui.player.LYRICS_TOP_EDGE_CLEAR
 import com.music.bitchord.ui.player.LYRICS_TOP_EDGE_FADE
 import com.music.bitchord.ui.player.LYRICS_TOP_MASK_HEIGHT
 import com.music.bitchord.ui.player.LyricBlurCache
+import com.music.bitchord.ui.player.LyricRowLook
+import com.music.bitchord.ui.player.LyricRowLookState
 import com.music.bitchord.ui.player.PAST_LINE_BLUR
 import com.music.bitchord.ui.player.PAST_LINE_BLUR_MAX_STEPS
 import com.music.bitchord.ui.player.PAST_LINE_BLUR_STEP_DP
+import com.music.bitchord.ui.player.SHIMMER_INITIAL_DELAY_MS
+import com.music.bitchord.ui.player.SHIMMER_REST_MS
+import com.music.bitchord.ui.player.SHIMMER_SWEEP_MS
 import com.music.bitchord.ui.player.TOP_FADE_MIN_ALPHA
 import com.music.bitchord.ui.player.WIPE_FEATHER_EM
 import com.music.bitchord.ui.player.WORD_RISE
@@ -30,6 +35,7 @@ import com.music.bitchord.ui.player.buildLyricDeadlineSchedule
 import com.music.bitchord.ui.player.collectGrowingGlyphs
 import com.music.bitchord.ui.player.computeDeadlineSleepMs
 import com.music.bitchord.ui.player.computeGlowRasterMetrics
+import com.music.bitchord.ui.player.computeRowStaggerY
 import com.music.bitchord.ui.player.hasAnyWordTimings
 import com.music.bitchord.ui.player.isRowVisibleInTopFadeMask
 import com.music.bitchord.ui.player.lyricBlurDpForStep
@@ -444,6 +450,47 @@ class PlayerLyricsPerfTest {
         }
         assertNull(unsupported.effectFor(2.0f))
         assertEquals(0, unsupportedAllocations)
+    }
+
+    @Test
+    fun shimmerGlintUsesRestingCadence() {
+        assertEquals(1_600, SHIMMER_SWEEP_MS)
+        assertEquals(3_400L, SHIMMER_REST_MS)
+        assertEquals(1_200L, SHIMMER_INITIAL_DELAY_MS)
+    }
+
+    @Test
+    fun rowStaggerIsZeroAtRestAndBoundedDuringScroll() {
+        val maxPx = 128f
+        val spanMs = 772f
+        assertEquals(0f, computeRowStaggerY(5, 5, 100f, spanMs, 100f, maxPx), 0.0001f)
+        assertEquals(0f, computeRowStaggerY(4, 5, 100f, spanMs, 100f, maxPx), 0.0001f)
+        assertEquals(0f, computeRowStaggerY(7, 5, 100f, spanMs, spanMs, maxPx), 0.0001f)
+        assertEquals(0f, computeRowStaggerY(7, 5, 0f, spanMs, 100f, maxPx), 0.0001f)
+        assertEquals(0f, computeRowStaggerY(7, 5, 100f, spanMs, 100f, 0f), 0.0001f)
+
+        val midPositive = computeRowStaggerY(7, 5, 500f, spanMs, 100f, maxPx)
+        val cappedPositive = computeRowStaggerY(7, 5, maxPx, spanMs, 100f, maxPx)
+        assertTrue("Expected positive stagger mid-scroll, got $midPositive", midPositive > 0f && midPositive < maxPx)
+        assertEquals(cappedPositive, midPositive, 0.0001f)
+
+        val midNegative = computeRowStaggerY(3, 5, -500f, spanMs, 100f, maxPx)
+        assertEquals(-midPositive, midNegative, 0.0001f)
+    }
+
+    @Test
+    fun lyricRowLookStateSnapsCleanlyAndReusesClock() {
+        val initial = LyricRowLook(alpha = 0.30f, scale = 1.0f, blurDp = 0f)
+        val state = LyricRowLookState(initial)
+        assertEquals(0.30f, state.alpha, 0.0001f)
+        assertEquals(1.0f, state.scale, 0.0001f)
+        assertEquals(0f, state.blurDp, 0.0001f)
+
+        val target = LyricRowLook(alpha = 1.0f, scale = 0.96f, blurDp = 2.0f)
+        state.snapTo(target)
+        assertEquals(1.0f, state.alpha, 0.0001f)
+        assertEquals(0.96f, state.scale, 0.0001f)
+        assertEquals(2.0f, state.blurDp, 0.0001f)
     }
 }
 
