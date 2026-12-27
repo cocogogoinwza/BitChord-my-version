@@ -1,156 +1,135 @@
 package com.music.bitchord
 
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.RenderEffect
-import androidx.compose.ui.graphics.TileMode
-import com.music.bitchord.ui.player.LYRIC_BLUR_MAX_STEPS
-import com.music.bitchord.ui.player.LyricBlurCache
-import com.music.bitchord.ui.player.LyricsEdgeFadeBands
-import com.music.bitchord.ui.player.computeLyricsEdgeFadeBands
-import com.music.bitchord.ui.player.lyricBlurDpForStep
-import com.music.bitchord.ui.player.lyricBlurStep
+import androidx.compose.ui.unit.dp
+import com.music.bitchord.ui.player.BACKING_REST_SCALE
+import com.music.bitchord.ui.player.GLOW_RADIUS
+import com.music.bitchord.ui.player.INACTIVE_SCALE
+import com.music.bitchord.ui.player.WIPE_FEATHER_EM
+import com.music.bitchord.ui.player.WORD_RISE
+import com.music.bitchord.ui.player.lyricFalloffAlpha
+import com.music.bitchord.ui.player.lyricRowEdgeAlpha
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlayerLyricsPerfTest {
     @Test
-    fun edgeFadeBandsSkipOffscreenStripsWhenEmptyOrInsideMiddle() {
-        assertEquals(
-            LyricsEdgeFadeBands(top = false, bottom = false),
-            computeLyricsEdgeFadeBands(
-                firstItemTopPx = null,
-                lastItemBottomPx = null,
-                topFadePx = 84f,
-                bottomFadeTopPx = 1916f,
-                marginPx = 60f,
-            ),
-        )
-        assertEquals(
-            LyricsEdgeFadeBands(top = false, bottom = false),
-            computeLyricsEdgeFadeBands(
-                firstItemTopPx = 200f,
-                lastItemBottomPx = 1600f,
-                topFadePx = 84f,
-                bottomFadeTopPx = 1916f,
-                marginPx = 60f,
-            ),
-        )
+    fun edgeAlphaIsFullInsideViewportAndForInvalidBounds() {
+        val viewport = 1600f
+        val topFade = 154f
+        val bottomFade = 176f
+
+        assertEquals(1f, lyricRowEdgeAlpha(82.5f, 120f, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(500f, 140f, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(0f, 120f, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(1480f, 120f, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(-50f, 120f, 0f, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(-50f, 120f, -100f, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(-50f, 0f, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(-50f, -20f, viewport, topFade, bottomFade), 0.0001f)
     }
 
     @Test
-    fun edgeFadeBandsActivateOnlyIntersectingEdgesWithMargin() {
-        val topFadePx = 84f
-        val bottomFadeTopPx = 1916f
-        val marginPx = 60f
+    fun edgeAlphaFadesContinuouslyAtTopEdgeForShortAndTallRows() {
+        val viewport = 1600f
+        val topFade = 154f
+        val bottomFade = 176f
 
-        assertEquals(
-            LyricsEdgeFadeBands(top = true, bottom = false),
-            computeLyricsEdgeFadeBands(143.9f, 1856f, topFadePx, bottomFadeTopPx, marginPx),
-        )
-        assertEquals(
-            LyricsEdgeFadeBands(top = false, bottom = false),
-            computeLyricsEdgeFadeBands(144f, 1856f, topFadePx, bottomFadeTopPx, marginPx),
-        )
-        assertEquals(
-            LyricsEdgeFadeBands(top = false, bottom = true),
-            computeLyricsEdgeFadeBands(144f, 1856.1f, topFadePx, bottomFadeTopPx, marginPx),
-        )
-        assertEquals(
-            LyricsEdgeFadeBands(top = true, bottom = true),
-            computeLyricsEdgeFadeBands(10f, 1990f, topFadePx, bottomFadeTopPx, marginPx),
-        )
-    }
+        val shortSize = 100f
+        assertEquals(1f, lyricRowEdgeAlpha(0f, shortSize, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(-shortSize, shortSize, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(-200f, shortSize, viewport, topFade, bottomFade), 0.0001f)
 
-    @Test
-    fun blurQuantizationHandlesEdgeValuesAndFalloffSteps() {
-        assertEquals(24, LYRIC_BLUR_MAX_STEPS)
-        assertEquals(0, lyricBlurStep(0f))
-        assertEquals(0, lyricBlurStep(0.05f))
-        assertEquals(0, lyricBlurStep(-1.5f))
-        assertEquals(0, lyricBlurStep(Float.NaN))
-        assertEquals(0, lyricBlurStep(Float.POSITIVE_INFINITY))
-        assertEquals(0f, lyricBlurDpForStep(0), 0.0001f)
-
-        assertEquals(10, lyricBlurStep(1.0f))
-        assertEquals(17, lyricBlurStep(1.7f))
-        assertEquals(24, lyricBlurStep(2.4f))
-        assertEquals(1.0f, lyricBlurDpForStep(10), 0.0001f)
-        assertEquals(1.7f, lyricBlurDpForStep(17), 0.0001f)
-        assertEquals(2.4f, lyricBlurDpForStep(24), 0.0001f)
-
-        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(5.0f))
-        assertEquals(2.4f, lyricBlurDpForStep(99), 0.0001f)
-    }
-
-    @Test
-    fun blurQuantizationProgressesSmoothlyAcrossZeroToOneDp() {
-        val steps = (1..10).map { lyricBlurStep(it * 0.1f) }
-        assertEquals((1..10).toList(), steps)
-
-        var previous = -1
-        for (i in 0..240) {
-            val step = lyricBlurStep(i * 0.01f)
-            assertTrue("Expected monotonic step at $i: $step < $previous", step >= previous)
-            previous = step
-        }
-    }
-
-    @Test
-    fun blurCacheSkipsUnsupportedOrZeroAndReusesBucketedEffects() {
-        var calls = 0
-        val createdRadii = mutableListOf<Float>()
-        val density = 2.75f
-        val factory: (Float) -> RenderEffect = { radiusPx ->
-            calls++
-            createdRadii += radiusPx
-            BlurEffect(radiusPx, radiusPx, TileMode.Decal)
+        var previous = 1f
+        for (step in 0..20) {
+            val top = -shortSize * (step / 20f)
+            val alpha = lyricRowEdgeAlpha(top, shortSize, viewport, topFade, bottomFade)
+            assertTrue("Expected non-increasing top alpha at $step: $alpha > $previous", alpha <= previous + 0.0001f)
+            previous = alpha
         }
 
-        val disabled = LyricBlurCache(density = density, blurSupported = false, factory = factory)
-        assertNull(disabled.effectFor(1.7f))
-
-        val zeroDensity = LyricBlurCache(density = 0f, blurSupported = true, factory = factory)
-        assertNull(zeroDensity.effectFor(1.7f))
-
-        val cache = LyricBlurCache(density = density, blurSupported = true, factory = factory)
-        assertNull(cache.effectFor(0f))
-        assertNull(cache.effectFor(0.05f))
-        assertEquals(0, calls)
-
-        val first = cache.effectFor(0.96f)
-        val second = cache.effectFor(1.04f)
-        assertSame(first, second)
-        assertEquals(1, calls)
-        assertEquals(1.0f * density, createdRadii.single(), 0.0001f)
+        val tallSize = 260f
+        assertEquals(1f, lyricRowEdgeAlpha(-40f, tallSize, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(topFade - tallSize, tallSize, viewport, topFade, bottomFade), 0.0001f)
+        val halfway = lyricRowEdgeAlpha(topFade * 0.5f - tallSize, tallSize, viewport, topFade, bottomFade)
+        assertEquals(0.5f, halfway, 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(-tallSize, tallSize, viewport, topFade, bottomFade), 0.0001f)
     }
 
     @Test
-    fun blurCacheCapsAllocationsAcrossDenseSweep() {
-        var calls = 0
-        val createdRadii = mutableListOf<Float>()
-        val density = 3.0f
-        val cache = LyricBlurCache(
-            density = density,
-            blurSupported = true,
-            factory = { radiusPx ->
-                calls++
-                createdRadii += radiusPx
-                BlurEffect(radiusPx, radiusPx, TileMode.Decal)
-            },
+    fun edgeAlphaFadesContinuouslyAtBottomEdgeForShortAndTallRows() {
+        val viewport = 1600f
+        val topFade = 154f
+        val bottomFade = 176f
+
+        val shortSize = 100f
+        assertEquals(1f, lyricRowEdgeAlpha(viewport - shortSize, shortSize, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(viewport, shortSize, viewport, topFade, bottomFade), 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(viewport + 80f, shortSize, viewport, topFade, bottomFade), 0.0001f)
+
+        var previous = 1f
+        for (step in 0..20) {
+            val top = (viewport - shortSize) + shortSize * (step / 20f)
+            val alpha = lyricRowEdgeAlpha(top, shortSize, viewport, topFade, bottomFade)
+            assertTrue("Expected non-increasing bottom alpha at $step: $alpha > $previous", alpha <= previous + 0.0001f)
+            previous = alpha
+        }
+
+        val tallSize = 300f
+        assertEquals(1f, lyricRowEdgeAlpha(viewport - bottomFade, tallSize, viewport, topFade, bottomFade), 0.0001f)
+        val halfway = lyricRowEdgeAlpha(viewport - bottomFade * 0.5f, tallSize, viewport, topFade, bottomFade)
+        assertEquals(0.5f, halfway, 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(viewport, tallSize, viewport, topFade, bottomFade), 0.0001f)
+    }
+
+    @Test
+    fun edgeAlphaCombinesBothEdgesAndStaysClamped() {
+        val alpha = lyricRowEdgeAlpha(
+            itemTopPx = -40f,
+            itemSizePx = 140f,
+            viewportHeightPx = 60f,
+            topFadePx = 140f,
+            bottomFadePx = 140f,
         )
+        assertTrue("Expected combined alpha in (0, 1), got $alpha", alpha in 0f..1f && alpha > 0f && alpha < 1f)
+        val topOnly = lyricRowEdgeAlpha(-40f, 140f, 500f, 140f, 140f)
+        val bottomOnly = lyricRowEdgeAlpha(20f, 140f, 120f, 140f, 140f)
+        assertEquals(topOnly * bottomOnly, alpha, 0.0001f)
 
-        for (i in 0..999) {
-            cache.effectFor(i * 0.003f)
-        }
+        val extremeTop = lyricRowEdgeAlpha(-5000f, 100f, 1600f, 154f, 176f)
+        val extremeBottom = lyricRowEdgeAlpha(5000f, 100f, 1600f, 154f, 176f)
+        assertEquals(0f, extremeTop, 0.0001f)
+        assertEquals(0f, extremeBottom, 0.0001f)
+    }
 
-        assertEquals(LYRIC_BLUR_MAX_STEPS, calls)
-        val expectedRadii = (1..LYRIC_BLUR_MAX_STEPS).map { it * 0.1f * density }
-        assertEquals(expectedRadii.size, createdRadii.size)
-        expectedRadii.zip(createdRadii).forEach { (expected, actual) ->
-            assertEquals(expected, actual, 0.0001f)
+    @Test
+    fun falloffAlphaSeparatesDepthCleanlyWithoutBlur() {
+        assertEquals(1f, lyricFalloffAlpha(0, centerFocus = false), 0.0001f)
+        assertEquals(1f, lyricFalloffAlpha(0, centerFocus = true), 0.0001f)
+        assertEquals(1f, lyricFalloffAlpha(-3, centerFocus = false), 0.0001f)
+        assertEquals(1f, lyricFalloffAlpha(-3, centerFocus = true), 0.0001f)
+
+        val phoneCurve = (0..5).map { lyricFalloffAlpha(it, centerFocus = false) }
+        for (i in 1 until phoneCurve.size) {
+            assertTrue("Expected phone falloff strictly decreasing at $i: $phoneCurve", phoneCurve[i] < phoneCurve[i - 1])
         }
+        assertTrue("Expected phone floor readable", phoneCurve.last() >= 0.25f)
+        assertEquals(phoneCurve.last(), lyricFalloffAlpha(99, centerFocus = false), 0.0001f)
+
+        val centeredCurve = (0..4).map { lyricFalloffAlpha(it, centerFocus = true) }
+        for (i in 1 until centeredCurve.size) {
+            assertTrue("Expected centered falloff strictly decreasing at $i: $centeredCurve", centeredCurve[i] < centeredCurve[i - 1])
+        }
+        assertTrue("Expected centered floor readable", centeredCurve.last() >= 0.25f)
+        assertEquals(centeredCurve.last(), lyricFalloffAlpha(99, centerFocus = true), 0.0001f)
+    }
+
+    @Test
+    fun lyricsMotionConstantsMatchAmLyricsProportions() {
+        assertEquals(0.98f, INACTIVE_SCALE, 0.0001f)
+        assertEquals(0.90f, BACKING_REST_SCALE, 0.0001f)
+        assertEquals(1.5.dp, WORD_RISE)
+        assertEquals(4.dp, GLOW_RADIUS)
+        assertEquals(1.0f, WIPE_FEATHER_EM, 0.0001f)
     }
 }
