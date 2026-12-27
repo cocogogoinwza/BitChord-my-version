@@ -128,6 +128,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -4630,7 +4631,7 @@ fun NowPlayingScreen(
                                     reduceMotion = lyricsTranslation.reduceMotion,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(top = HEADER_HEIGHT)
+                                        .zIndex(-1f)
                                         // Keep the prepared list measured but completely
                                         // outside hit-testing/drawing until it is needed.
                                         .offset {
@@ -4666,7 +4667,27 @@ fun NowPlayingScreen(
                                         picked = lyricPicker.picks,
                                         onPickLine = lyricPicker.pick,
                                         onTogglePick = lyricPicker.toggle,
+                                        headerOverlap = HEADER_HEIGHT,
                                         modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                if (lyricsPanelVisible) {
+                                    // Claims sibling hit-testing over the mini-header band so tapping or
+                                    // dragging empty header whitespace cannot scroll the lyrics list or seek
+                                    // a faded row, while leaving events unconsumed so header controls
+                                    // (zIndex 0) and the sheet's downward dismiss drag work unchanged.
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(HEADER_HEIGHT)
+                                            .zIndex(-0.5f)
+                                            .pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        awaitPointerEvent(PointerEventPass.Final)
+                                                    }
+                                                }
+                                            },
                                     )
                                 }
 

@@ -45,9 +45,21 @@ import com.music.bitchord.ui.player.lyricPanelTextStyle
 import com.music.bitchord.ui.player.lyricPastLineTargetBlurDp
 import com.music.bitchord.ui.player.lyricRowEdgeAlpha
 import com.music.bitchord.ui.player.lyricRowTargetScale
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
+import com.music.bitchord.ui.player.HEADER_OVERLAP_BLUR
+import com.music.bitchord.ui.player.LYRICS_HEADER_MASK_SPAN
+import com.music.bitchord.ui.player.LYRICS_HEADER_MASK_TOP_INSET
+import com.music.bitchord.ui.player.LYRIC_BLUR_MAX_STEPS
+import com.music.bitchord.ui.player.lyricHeaderZoneBlurDp
+import com.music.bitchord.ui.player.lyricRowOffsetFromAnchor
 import kotlin.math.ceil
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -421,7 +433,8 @@ class PlayerLyricsPerfTest {
         assertEquals(1, lyricBlurStep(0.2f))
         assertEquals(5, lyricBlurStep(1.0f))
         assertEquals(10, lyricBlurStep(2.0f))
-        assertEquals(10, lyricBlurStep(5.0f))
+        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(HEADER_OVERLAP_BLUR.value))
+        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(5.0f))
         assertEquals(1.0f, lyricBlurDpForStep(5), 0.0001f)
 
         // Cache reuses identical quantized steps and respects blurSupported=false.
@@ -491,6 +504,183 @@ class PlayerLyricsPerfTest {
         assertEquals(1.0f, state.alpha, 0.0001f)
         assertEquals(0.96f, state.scale, 0.0001f)
         assertEquals(2.0f, state.blurDp, 0.0001f)
+    }
+
+    @Test
+    fun headerOverlapMaskFadesAcross64dpAndSkipsRestingActiveRow() {
+        assertEquals(8.dp, LYRICS_HEADER_MASK_TOP_INSET)
+        assertEquals(64.dp, LYRICS_HEADER_MASK_SPAN)
+
+        val viewport = 1600f
+        val topMaskStart = LYRICS_HEADER_MASK_TOP_INSET.value
+        val topMaskEnd = topMaskStart + LYRICS_HEADER_MASK_SPAN.value
+        val topFade = LYRICS_TOP_EDGE_FADE.value
+        val topClear = LYRICS_TOP_EDGE_CLEAR.value
+        val bottomFade = 64f
+        val glowRoom = 10f
+
+        // Resting active row at 90dp (40dp focusTop + 60dp headerOverlap - 10dp GLOW_ROOM) skips mask.
+        assertFalse(
+            isRowVisibleInTopFadeMask(90f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+        )
+        // Rows passing behind the mini-header band engage the 64dp DstIn mask.
+        assertTrue(
+            isRowVisibleInTopFadeMask(29f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+        )
+        assertTrue(
+            isRowVisibleInTopFadeMask(10f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+        )
+        // Row completely above the 8dp top inset skips saveLayer.
+        assertFalse(
+            isRowVisibleInTopFadeMask(-60f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+        )
+    }
+
+    @Test
+    fun headerZoneBlurRampsSmoothlyAndRespectsToggleAndPicking() {
+        val start = LYRICS_HEADER_MASK_TOP_INSET.value
+        val end = start + LYRICS_HEADER_MASK_SPAN.value
+        val rowHeight = 61f
+
+        assertEquals(
+            0f,
+            lyricHeaderZoneBlurDp(90f, rowHeight, end, start, blurEnabled = true, picking = false),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricHeaderZoneBlurDp(20f, rowHeight, end, start, blurEnabled = false, picking = false),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricHeaderZoneBlurDp(20f, rowHeight, end, start, blurEnabled = true, picking = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricHeaderZoneBlurDp(20f, rowHeight, start, start, blurEnabled = true, picking = false),
+            0.0001f,
+        )
+
+        var previous = 0f
+        for (y in 72 downTo 8 step 4) {
+            val blur = lyricHeaderZoneBlurDp(y.toFloat(), rowHeight, end, start, blurEnabled = true, picking = false)
+            assertTrue("Expected non-decreasing header blur at y=$y: $blur < $previous", blur + 0.0001f >= previous)
+            previous = blur
+        }
+        assertEquals(
+            HEADER_OVERLAP_BLUR.value,
+            lyricHeaderZoneBlurDp(-40f, rowHeight, end, start, blurEnabled = true, picking = false),
+            0.0001f,
+        )
+    }
+
+    @Test
+    fun introOffsetPreservesDepthFalloffBeforeFirstLine() {
+        val introOffsets = (0..4).map { lyricRowOffsetFromAnchor(it, scrollLine = -1) }
+        assertEquals(listOf(1, 2, 3, 4, 5), introOffsets)
+        assertTrue(introOffsets.all { it >= 0 })
+
+        val introAlphas = introOffsets.map { lyricFalloffAlpha(it, centerFocus = false) }
+        for (i in 1 until introAlphas.size) {
+            assertTrue("Expected strictly decreasing intro alpha at $i: $introAlphas", introAlphas[i] < introAlphas[i - 1])
+        }
+
+        assertEquals(-3, lyricRowOffsetFromAnchor(0, scrollLine = 3))
+        assertEquals(0, lyricRowOffsetFromAnchor(3, scrollLine = 3))
+        assertEquals(2, lyricRowOffsetFromAnchor(5, scrollLine = 3))
+    }
+
+    @Test
+    fun lyricRowLookStateInterruptAndRetargetDoesNotFlashBackOrFreeze() = runBlocking {
+        val state = LyricRowLookState(LyricRowLook(alpha = 0.30f, scale = 1.0f, blurDp = 0f))
+        val targetA = LyricRowLook(alpha = 1.0f, scale = 1.0f, blurDp = 0f)
+        val targetB = LyricRowLook(alpha = 0.54f, scale = 1.0f, blurDp = 0f)
+
+        // Start animating 0.30 -> 1.0 over 400ms, cancel after 3 advancing frames (~150ms).
+        val firstClock = object : MonotonicFrameClock {
+            private var nowNs = 0L
+            private var frames = 0
+            var job: Job? = null
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+                frames++
+                nowNs += 50_000_000L
+                if (frames == 5) {
+                    job?.cancel()
+                    throw CancellationException("interrupt")
+                }
+                return onFrame(nowNs)
+            }
+        }
+        val firstJob = launch(firstClock) {
+            state.animateTo(targetA, alphaMs = 400, scaleMs = 120)
+        }
+        firstClock.job = firstJob
+        firstJob.join()
+        val midAlpha = state.alpha
+        assertTrue(
+            "Expected mid-flight alpha strictly between 0.30 and 1.0, got $midAlpha",
+            midAlpha > 0.30f && midAlpha < 1.0f,
+        )
+
+        // Retarget to a new value: must start from midAlpha, never flashing back to 0.30.
+        val samples = mutableListOf<Float>()
+        val retargetClock = object : MonotonicFrameClock {
+            private var nowNs = 0L
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+                nowNs += 50_000_000L
+                val res = onFrame(nowNs)
+                samples.add(state.alpha)
+                return res
+            }
+        }
+        withContext(retargetClock) {
+            state.animateTo(targetB, alphaMs = 200, scaleMs = 120)
+        }
+        assertEquals(targetB.alpha, state.alpha, 0.0001f)
+        val low = minOf(midAlpha, targetB.alpha) - 0.001f
+        assertTrue(
+            "Expected retarget to stay >= $low (no flashback to 0.30), samples=$samples",
+            samples.all { it >= low },
+        )
+
+        // Cancel mid-flight and re-issue the SAME target: must finish instead of returning early.
+        val cancelSameClock = object : MonotonicFrameClock {
+            private var nowNs = 0L
+            private var frames = 0
+            var job: Job? = null
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+                frames++
+                nowNs += 50_000_000L
+                if (frames == 4) {
+                    job?.cancel()
+                    throw CancellationException("cancel same target")
+                }
+                return onFrame(nowNs)
+            }
+        }
+        val cancelledSame = launch(cancelSameClock) {
+            state.animateTo(targetA, alphaMs = 400, scaleMs = 120)
+        }
+        cancelSameClock.job = cancelledSame
+        cancelledSame.join()
+        assertTrue(
+            "Expected incomplete alpha after cancellation, got ${state.alpha}",
+            state.alpha < targetA.alpha - 0.01f,
+        )
+
+        val finishClock = object : MonotonicFrameClock {
+            private var nowNs = 0L
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+                nowNs += 50_000_000L
+                return onFrame(nowNs)
+            }
+        }
+        withContext(finishClock) {
+            state.animateTo(targetA, alphaMs = 200, scaleMs = 120)
+        }
+        assertEquals(targetA.alpha, state.alpha, 0.0001f)
     }
 }
 
