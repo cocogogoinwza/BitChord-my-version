@@ -1,6 +1,9 @@
 import java.util.Properties
 import java.security.MessageDigest
 import java.io.FileInputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 plugins {
     id("com.android.application")
@@ -296,16 +299,16 @@ abstract class StripNewPipeExtractorUtils : DefaultTask() {
         val outFile = outputJar.get().asFile
         outFile.parentFile?.mkdirs()
         val seen = HashSet<String>()
-        java.util.zip.ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
+        ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
             inputJars.files.forEach { jarFile ->
-                java.util.zip.ZipInputStream(jarFile.inputStream().buffered()).use { zis ->
+                ZipInputStream(jarFile.inputStream().buffered()).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
                         val name = entry.name
                         val skip = name == "org/schabi/newpipe/extractor/utils/Utils.class" ||
                             (name.startsWith("org/schabi/newpipe/extractor/utils/Utils\$") && name.endsWith(".class"))
                         if (!skip && seen.add(name)) {
-                            val outEntry = java.util.zip.ZipEntry(name)
+                            val outEntry = ZipEntry(name)
                             outEntry.time = 0L
                             zos.putNextEntry(outEntry)
                             if (!entry.isDirectory) {
