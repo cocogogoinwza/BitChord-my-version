@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -92,6 +93,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
@@ -100,8 +102,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
@@ -157,6 +161,7 @@ import com.music.bitchord.data.lyrics.LyricAlignment
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.lyrics.translationLanguageName
+import com.music.bitchord.ui.graphics.FADE_CURVE_STOPS
 import com.music.bitchord.ui.graphics.smootherStep
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.Haptics
@@ -439,6 +444,60 @@ internal fun lyricFalloffAlpha(distance: Int, centerFocus: Boolean): Float {
     return falloff[distance.coerceIn(0, falloff.lastIndex)]
 }
 
+internal val PAST_LINE_BLUR = 2.dp
+internal const val PAST_LINE_BLUR_STEP_DP = 0.2f
+internal val PAST_LINE_BLUR_MAX_STEPS =
+    (PAST_LINE_BLUR.value / PAST_LINE_BLUR_STEP_DP).roundToInt()
+
+internal fun lyricPastLineTargetBlurDp(
+    isSynced: Boolean,
+    isPast: Boolean,
+    isActive: Boolean,
+    browsing: Boolean,
+    blurEnabled: Boolean,
+): Float = if (isSynced && isPast && !isActive && !browsing && blurEnabled) {
+    PAST_LINE_BLUR.value
+} else {
+    0f
+}
+
+internal fun lyricBlurStep(blurDp: Float): Int {
+    if (!blurDp.isFinite() || blurDp <= PAST_LINE_BLUR_STEP_DP * 0.5f) return 0
+    return (blurDp / PAST_LINE_BLUR_STEP_DP).roundToInt().coerceIn(0, PAST_LINE_BLUR_MAX_STEPS)
+}
+
+internal fun lyricBlurDpForStep(step: Int): Float =
+    step.coerceIn(0, PAST_LINE_BLUR_MAX_STEPS) * PAST_LINE_BLUR_STEP_DP
+
+/**
+ * Panel-wide cache of `0.2.dp`-quantized [BlurEffect] instances so past lines
+ * animate blur inside their existing [graphicsLayer] with zero per-frame allocations.
+ */
+@Stable
+internal class LyricBlurCache(
+    private val density: Float,
+    private val blurSupported: Boolean = renderEffectBlurSupported,
+    private val factory: (Float) -> RenderEffect = { radiusPx ->
+        BlurEffect(radiusPx, radiusPx, TileMode.Decal)
+    },
+) {
+    private val effects = arrayOfNulls<RenderEffect>(PAST_LINE_BLUR_MAX_STEPS + 1)
+
+    fun effectFor(blurDp: Float): RenderEffect? {
+        if (!blurSupported || density <= 0f) return null
+        val step = lyricBlurStep(blurDp)
+        if (step == 0) return null
+        return effects[step] ?: run {
+            val radiusPx = lyricBlurDpForStep(step) * density
+            if (radiusPx <= 0f) {
+                null
+            } else {
+                factory(radiusPx).also { effects[step] = it }
+            }
+        }
+    }
+}
+
 /**
  * The shape of the page the lyrics are going to fill.
  *
@@ -486,6 +545,7 @@ internal const val LYRIC_PRESS_SCALE_MS = 120
 internal data class LyricRowLook(
     val alpha: Float,
     val scale: Float,
+    val blurDp: Float = 0f,
 )
 
 @Stable
@@ -520,6 +580,12 @@ internal class LyricRowLookState(initial: LyricRowLook) {
             return mix(seg.from.scale, seg.to.scale, seg.scaleMs, seg)
         }
 
+    val blurDp: Float
+        get() {
+            val seg = segment
+            return mix(seg.from.blurDp, seg.to.blurDp, seg.alphaMs, seg)
+        }
+
     fun snapTo(target: LyricRowLook) {
         if (segment.from == target && segment.to == target) return
         segment = Segment(target, target, 0, 0, Animatable(0f))
@@ -527,9 +593,9 @@ internal class LyricRowLookState(initial: LyricRowLook) {
 
     suspend fun animateTo(target: LyricRowLook, alphaMs: Int, scaleMs: Int) {
         if (segment.to == target) return
-        val current = LyricRowLook(alpha = alpha, scale = scale)
+        val current = LyricRowLook(alpha = alpha, scale = scale, blurDp = blurDp)
         val total = maxOf(
-            if (current.alpha != target.alpha) alphaMs else 0,
+            if (current.alpha != target.alpha || current.blurDp != target.blurDp) alphaMs else 0,
             if (current.scale != target.scale) scaleMs else 0,
         )
         if (total <= 0) {
@@ -2271,8 +2337,16 @@ internal fun rememberPlayerControlsOnScroll(
     }
 }
 
-private val LYRICS_TOP_EDGE_FADE = 56.dp
+internal val LYRICS_TOP_EDGE_FADE = 72.dp
+internal val LYRICS_TOP_EDGE_CLEAR = 24.dp
+internal val LYRICS_TOP_MASK_HEIGHT = 36.dp
 private val LYRICS_BOTTOM_EDGE_FADE = 64.dp
+internal const val TOP_FADE_MIN_ALPHA = 0.01f
+
+private val LYRICS_TOP_MASK_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
+    val t = i / FADE_CURVE_STOPS.toFloat()
+    t to Color.Black.copy(alpha = smootherStep(t))
+}
 
 /**
  * Computes a smooth `[0f, 1f]` edge-attenuation factor for a single row from
@@ -2285,14 +2359,16 @@ internal fun lyricRowEdgeAlpha(
     viewportHeightPx: Float,
     topFadePx: Float,
     bottomFadePx: Float,
+    topClearPx: Float = 0f,
 ): Float {
     if (viewportHeightPx <= 0f || itemSizePx <= 0f) return 1f
     val itemBottomPx = itemTopPx + itemSizePx
+    val safeTopClear = topClearPx.coerceAtLeast(0f)
     val topSpan = minOf(itemSizePx, topFadePx)
-    val topAlpha = if (itemTopPx >= 0f || topSpan <= 0f) {
+    val topAlpha = if (itemTopPx >= safeTopClear || topSpan <= 0f) {
         1f
     } else {
-        smootherStep((itemBottomPx / topSpan).coerceIn(0f, 1f))
+        smootherStep(((itemBottomPx - safeTopClear) / topSpan).coerceIn(0f, 1f))
     }
     val bottomSpan = minOf(itemSizePx, bottomFadePx)
     val bottomAlpha = if (itemBottomPx <= viewportHeightPx || bottomSpan <= 0f) {
@@ -2307,6 +2383,7 @@ private fun LazyListLayoutInfo.edgeAlphaFor(
     index: Int,
     topFadePx: Float,
     bottomFadePx: Float,
+    topClearPx: Float = 0f,
     extraTranslationY: Float = 0f,
 ): Float {
     val viewportHeight = viewportSize.height.toFloat()
@@ -2321,10 +2398,107 @@ private fun LazyListLayoutInfo.edgeAlphaFor(
                 viewportHeightPx = viewportHeight,
                 topFadePx = topFadePx,
                 bottomFadePx = bottomFadePx,
+                topClearPx = topClearPx,
             )
         }
     }
     return 1f
+}
+
+internal fun isRowVisibleInTopFadeMask(
+    itemTopPx: Float,
+    itemSizePx: Float,
+    viewportHeightPx: Float,
+    topMaskPx: Float,
+    topFadePx: Float,
+    bottomFadePx: Float,
+    topClearPx: Float,
+    glowRoomPx: Float,
+): Boolean {
+    if (viewportHeightPx <= 0f || topMaskPx <= 0f || itemSizePx <= 0f) return false
+    val contentTriggerY = (topMaskPx - glowRoomPx).coerceAtLeast(0f)
+    if (itemTopPx >= contentTriggerY) return false
+    val itemBottomPx = itemTopPx + itemSizePx
+    if (itemBottomPx <= 0f) return false
+    return lyricRowEdgeAlpha(
+        itemTopPx = itemTopPx,
+        itemSizePx = itemSizePx,
+        viewportHeightPx = viewportHeightPx,
+        topFadePx = topFadePx,
+        bottomFadePx = bottomFadePx,
+        topClearPx = topClearPx,
+    ) > TOP_FADE_MIN_ALPHA
+}
+
+private fun Modifier.lyricsTopFadeEdge(
+    listState: LazyListState,
+    topMaskHeight: Dp = LYRICS_TOP_MASK_HEIGHT,
+    topFadePx: Float,
+    bottomFadePx: Float,
+    topClearPx: Float,
+): Modifier = drawWithCache {
+    val widthPx = size.width
+    val heightPx = size.height
+    val maskPx = topMaskHeight.toPx().roundToInt().toFloat()
+        .coerceIn(0f, (heightPx * 0.5f).coerceAtLeast(0f))
+    val glowRoomPx = GLOW_ROOM.toPx()
+    val paint = Paint()
+    val topBounds = Rect(0f, 0f, widthPx, maskPx)
+    val topBrush = if (maskPx > 0f) {
+        Brush.verticalGradient(*LYRICS_TOP_MASK_STOPS, startY = 0f, endY = maskPx)
+    } else {
+        null
+    }
+
+    onDrawWithContent {
+        if (topBrush == null || widthPx <= 0f || heightPx <= 0f) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        val layoutInfo = listState.layoutInfo
+        val viewportHeight = layoutInfo.viewportSize.height.toFloat()
+        val visibleItems = layoutInfo.visibleItemsInfo
+        var fadeTop = false
+        for (i in visibleItems.indices) {
+            val item = visibleItems[i]
+            val itemTop = (item.offset - layoutInfo.viewportStartOffset).toFloat()
+            if (itemTop >= (maskPx - glowRoomPx).coerceAtLeast(0f)) break
+            if (isRowVisibleInTopFadeMask(
+                    itemTopPx = itemTop,
+                    itemSizePx = item.size.toFloat(),
+                    viewportHeightPx = viewportHeight,
+                    topMaskPx = maskPx,
+                    topFadePx = topFadePx,
+                    bottomFadePx = bottomFadePx,
+                    topClearPx = topClearPx,
+                    glowRoomPx = glowRoomPx,
+                )
+            ) {
+                fadeTop = true
+                break
+            }
+        }
+        if (!fadeTop) {
+            drawContent()
+            return@onDrawWithContent
+        }
+        if (heightPx > maskPx) {
+            clipRect(left = 0f, top = maskPx, right = widthPx, bottom = heightPx) {
+                this@onDrawWithContent.drawContent()
+            }
+        }
+        clipRect(left = 0f, top = 0f, right = widthPx, bottom = maskPx) {
+            drawContext.canvas.withSaveLayer(topBounds, paint) {
+                this@onDrawWithContent.drawContent()
+                drawRect(
+                    brush = topBrush,
+                    topLeft = Offset.Zero,
+                    size = Size(widthPx, maskPx),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -2465,10 +2639,13 @@ internal fun LyricsPanel(
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
 
     val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur
+    val blurEnabled = renderEffectBlurSupported && !reduceDynamicBlur && lyricsBlur
     val textMeasurer = rememberTextMeasurer()
     val glowCache = remember(trackKey) { LyricGlowCache() }
     val edgeDensity = LocalDensity.current
+    val blurCache = remember(edgeDensity.density) { LyricBlurCache(edgeDensity.density) }
     val topEdgeFadePx = with(edgeDensity) { LYRICS_TOP_EDGE_FADE.toPx() }
+    val topEdgeClearPx = with(edgeDensity) { LYRICS_TOP_EDGE_CLEAR.toPx() }
     val bottomEdgeFadePx = with(edgeDensity) { LYRICS_BOTTOM_EDGE_FADE.toPx() }
 
     LaunchedEffect(listState) {
@@ -2649,7 +2826,13 @@ internal fun LyricsPanel(
             // the list — and picking leaves them nothing at all: the gesture
             // below takes taps at the initial pass, so while a pick is open it
             // would swallow every choice before the row ever saw it.
-            .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap),
+            .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
+            .lyricsTopFadeEdge(
+                listState = listState,
+                topFadePx = topEdgeFadePx,
+                bottomFadePx = bottomEdgeFadePx,
+                topClearPx = topEdgeClearPx,
+            ),
         // Each row carries GLOW_ROOM of its own inset for the halo, so the
         // list hands that much back — otherwise the lines would sit a glow's
         // width further apart and further in than they used to.
@@ -2674,7 +2857,12 @@ internal fun LyricsPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .graphicsLayer {
-                            alpha = listState.layoutInfo.edgeAlphaFor(index, topEdgeFadePx, bottomEdgeFadePx)
+                            alpha = listState.layoutInfo.edgeAlphaFor(
+                                index = index,
+                                topFadePx = topEdgeFadePx,
+                                bottomFadePx = bottomEdgeFadePx,
+                                topClearPx = topEdgeClearPx,
+                            )
                         }
                         .padding(top = if (index == 0) 6.dp else 24.dp, bottom = 8.dp)
                         .padding(horizontal = GLOW_ROOM),
@@ -2790,7 +2978,12 @@ internal fun LyricsPanel(
                             scaleY = grow
                             transformOrigin = TransformOrigin(0f, 0.5f)
                             alpha = lineAlphaState.value * swell *
-                                listState.layoutInfo.edgeAlphaFor(index, topEdgeFadePx, bottomEdgeFadePx)
+                                listState.layoutInfo.edgeAlphaFor(
+                                    index = index,
+                                    topFadePx = topEdgeFadePx,
+                                    bottomFadePx = bottomEdgeFadePx,
+                                    topClearPx = topEdgeClearPx,
+                                )
                         }
                         .drawBehind {
                             // Read here rather than in composition: the fill
@@ -2850,7 +3043,18 @@ internal fun LyricsPanel(
                     isActive = isActive,
                     pressed = pressed,
                 )
-                val lookTarget = LyricRowLook(alpha = targetAlpha, scale = targetScale)
+                val targetBlurDp = lyricPastLineTargetBlurDp(
+                    isSynced = isSynced,
+                    isPast = sung,
+                    isActive = isActive,
+                    browsing = browsing,
+                    blurEnabled = blurEnabled,
+                )
+                val lookTarget = LyricRowLook(
+                    alpha = targetAlpha,
+                    scale = targetScale,
+                    blurDp = targetBlurDp,
+                )
                 val lookState = remember(trackKey) { LyricRowLookState(lookTarget) }
                 val alphaSettleMs = if (reduceAnimation) 0 else LYRIC_SETTLE_MS
                 val scaleSettleMs = if (reduceAnimation) 0 else LYRIC_PRESS_SCALE_MS
@@ -2910,12 +3114,19 @@ internal fun LyricsPanel(
                             }
                         }
                         translationY = staggerY
-                        alpha = lookState.alpha * listState.layoutInfo.edgeAlphaFor(
+                        val rowAlpha = lookState.alpha * listState.layoutInfo.edgeAlphaFor(
                             index = index,
                             topFadePx = topEdgeFadePx,
                             bottomFadePx = bottomEdgeFadePx,
+                            topClearPx = topEdgeClearPx,
                             extraTranslationY = staggerY,
                         )
+                        alpha = rowAlpha
+                        renderEffect = if (rowAlpha > TOP_FADE_MIN_ALPHA) {
+                            blurCache.effectFor(lookState.blurDp)
+                        } else {
+                            null
+                        }
                     }
                     .clip(RoundedCornerShape(10.dp))
                     // The chosen lines are marked on the row itself rather

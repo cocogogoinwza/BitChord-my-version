@@ -16,6 +16,14 @@ import com.music.bitchord.ui.player.GLOW_MAX_MASK_SIDE
 import com.music.bitchord.ui.player.GLOW_RADIUS
 import com.music.bitchord.ui.player.GLOW_RASTER_SCALE
 import com.music.bitchord.ui.player.INACTIVE_SCALE
+import com.music.bitchord.ui.player.LYRICS_TOP_EDGE_CLEAR
+import com.music.bitchord.ui.player.LYRICS_TOP_EDGE_FADE
+import com.music.bitchord.ui.player.LYRICS_TOP_MASK_HEIGHT
+import com.music.bitchord.ui.player.LyricBlurCache
+import com.music.bitchord.ui.player.PAST_LINE_BLUR
+import com.music.bitchord.ui.player.PAST_LINE_BLUR_MAX_STEPS
+import com.music.bitchord.ui.player.PAST_LINE_BLUR_STEP_DP
+import com.music.bitchord.ui.player.TOP_FADE_MIN_ALPHA
 import com.music.bitchord.ui.player.WIPE_FEATHER_EM
 import com.music.bitchord.ui.player.WORD_RISE
 import com.music.bitchord.ui.player.buildLyricDeadlineSchedule
@@ -23,10 +31,16 @@ import com.music.bitchord.ui.player.collectGrowingGlyphs
 import com.music.bitchord.ui.player.computeDeadlineSleepMs
 import com.music.bitchord.ui.player.computeGlowRasterMetrics
 import com.music.bitchord.ui.player.hasAnyWordTimings
+import com.music.bitchord.ui.player.isRowVisibleInTopFadeMask
+import com.music.bitchord.ui.player.lyricBlurDpForStep
+import com.music.bitchord.ui.player.lyricBlurStep
 import com.music.bitchord.ui.player.lyricFalloffAlpha
 import com.music.bitchord.ui.player.lyricPanelTextStyle
+import com.music.bitchord.ui.player.lyricPastLineTargetBlurDp
 import com.music.bitchord.ui.player.lyricRowEdgeAlpha
 import com.music.bitchord.ui.player.lyricRowTargetScale
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
 import kotlin.math.ceil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -289,6 +303,147 @@ class PlayerLyricsPerfTest {
         assertEquals(0L, computeDeadlineSleepMs(positionMs = 0L, schedule = schedule, playbackRate = 1.0, isGliding = true))
         assertNull(computeDeadlineSleepMs(positionMs = 10_000L, schedule = schedule, playbackRate = 1.0))
         assertNull(computeDeadlineSleepMs(positionMs = 15_000L, schedule = schedule, playbackRate = 1.0))
+    }
+
+    @Test
+    fun topClearEdgeAlphaFadesPastLinesBeforeMiniHeaderAndKeepsActiveCrisp() {
+        assertEquals(72.dp, LYRICS_TOP_EDGE_FADE)
+        assertEquals(24.dp, LYRICS_TOP_EDGE_CLEAR)
+        assertEquals(36.dp, LYRICS_TOP_MASK_HEIGHT)
+
+        val viewport = 1600f
+        val topFade = LYRICS_TOP_EDGE_FADE.value
+        val topClear = LYRICS_TOP_EDGE_CLEAR.value
+        val bottomFade = 64f
+
+        // Resting active row at 30dp (40dp focusTop - 10dp GLOW_ROOM) stays strictly opaque.
+        assertEquals(1f, lyricRowEdgeAlpha(30f, 61f, viewport, topFade, bottomFade, topClear), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(30f, 180f, viewport, topFade, bottomFade, topClear), 0.0001f)
+        assertEquals(1f, lyricRowEdgeAlpha(topClear, 100f, viewport, topFade, bottomFade, topClear), 0.0001f)
+
+        // Scrolling upward monotonically reduces alpha and hits 0 at itemBottomPx <= topClear.
+        var previous = 1f
+        for (step in 0..20) {
+            val top = topClear - (100f * (step / 20f))
+            val alpha = lyricRowEdgeAlpha(top, 100f, viewport, topFade, bottomFade, topClear)
+            assertTrue("Expected non-increasing top alpha at $step: $alpha > $previous", alpha <= previous + 0.0001f)
+            previous = alpha
+        }
+        assertEquals(0f, lyricRowEdgeAlpha(topClear - 61f, 61f, viewport, topFade, bottomFade, topClear), 0.0001f)
+        assertEquals(0f, lyricRowEdgeAlpha(-40f, 61f, viewport, topFade, bottomFade, topClear), 0.0001f)
+
+        // A parked past row whose bottom sits just above the resting active line (30dp) dissolves almost completely.
+        val parkedShortBottom = lyricRowEdgeAlpha(-31f, 61f, viewport, topFade, bottomFade, topClear)
+        assertTrue("Expected parked short past row below TOP_FADE_MIN_ALPHA, got $parkedShortBottom", parkedShortBottom < TOP_FADE_MIN_ALPHA)
+        val parkedTallBottom = lyricRowEdgeAlpha(-72f, 102f, viewport, topFade, bottomFade, topClear)
+        assertTrue("Expected parked tall past row below TOP_FADE_MIN_ALPHA, got $parkedTallBottom", parkedTallBottom < TOP_FADE_MIN_ALPHA)
+    }
+
+    @Test
+    fun topFadeMaskOnlyActivatesWhenVisibleRowEntersTopStrip() {
+        val viewport = 1600f
+        val topMask = LYRICS_TOP_MASK_HEIGHT.value
+        val topFade = LYRICS_TOP_EDGE_FADE.value
+        val topClear = LYRICS_TOP_EDGE_CLEAR.value
+        val bottomFade = 64f
+        val glowRoom = 10f
+
+        // Resting active row at 30dp (outside triggerY = 26dp) does not engage saveLayer.
+        assertFalse(
+            isRowVisibleInTopFadeMask(30f, 61f, viewport, topMask, topFade, bottomFade, topClear, glowRoom),
+        )
+        // Already-dissolved parked past row does not engage saveLayer.
+        assertFalse(
+            isRowVisibleInTopFadeMask(-31f, 61f, viewport, topMask, topFade, bottomFade, topClear, glowRoom),
+        )
+        // Row completely scrolled above viewport does not engage saveLayer.
+        assertFalse(
+            isRowVisibleInTopFadeMask(-120f, 80f, viewport, topMask, topFade, bottomFade, topClear, glowRoom),
+        )
+        // Outgoing or dragged row with visible alpha inside the top strip DOES engage the top mask.
+        assertTrue(
+            isRowVisibleInTopFadeMask(10f, 61f, viewport, topMask, topFade, bottomFade, topClear, glowRoom),
+        )
+        assertTrue(
+            isRowVisibleInTopFadeMask(-10f, 80f, viewport, topMask, topFade, bottomFade, topClear, glowRoom),
+        )
+    }
+
+    @Test
+    fun pastLineBlurTargetsOnlyPastRowsAndCachesQuantizedEffects() {
+        assertTrue("PAST_LINE_BLUR should stay in 1.5..2.5dp", PAST_LINE_BLUR.value in 1.5f..2.5f)
+        assertEquals(2.0f, PAST_LINE_BLUR.value, 0.0001f)
+        assertEquals(10, PAST_LINE_BLUR_MAX_STEPS)
+        assertEquals(0.2f, PAST_LINE_BLUR_STEP_DP, 0.0001f)
+
+        // Only synced, past, inactive, non-browsing rows with blur enabled receive blur.
+        assertEquals(
+            PAST_LINE_BLUR.value,
+            lyricPastLineTargetBlurDp(isSynced = true, isPast = true, isActive = false, browsing = false, blurEnabled = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricPastLineTargetBlurDp(isSynced = true, isPast = true, isActive = true, browsing = false, blurEnabled = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricPastLineTargetBlurDp(isSynced = true, isPast = false, isActive = false, browsing = false, blurEnabled = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricPastLineTargetBlurDp(isSynced = true, isPast = true, isActive = false, browsing = true, blurEnabled = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricPastLineTargetBlurDp(isSynced = false, isPast = true, isActive = false, browsing = false, blurEnabled = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            lyricPastLineTargetBlurDp(isSynced = true, isPast = true, isActive = false, browsing = false, blurEnabled = false),
+            0.0001f,
+        )
+
+        // Quantization and clamping.
+        assertEquals(0, lyricBlurStep(0f))
+        assertEquals(0, lyricBlurStep(Float.NaN))
+        assertEquals(0, lyricBlurStep(0.05f))
+        assertEquals(1, lyricBlurStep(0.2f))
+        assertEquals(5, lyricBlurStep(1.0f))
+        assertEquals(10, lyricBlurStep(2.0f))
+        assertEquals(10, lyricBlurStep(5.0f))
+        assertEquals(1.0f, lyricBlurDpForStep(5), 0.0001f)
+
+        // Cache reuses identical quantized steps and respects blurSupported=false.
+        var allocations = 0
+        val cache = LyricBlurCache(density = 2.75f, blurSupported = true) { radiusPx ->
+            allocations++
+            BlurEffect(radiusPx, radiusPx, TileMode.Decal)
+        }
+        assertNull(cache.effectFor(0f))
+        assertNull(cache.effectFor(0.05f))
+        assertEquals(0, allocations)
+
+        val e1 = cache.effectFor(0.96f)
+        val e2 = cache.effectFor(1.04f)
+        assertTrue(e1 != null && e1 === e2)
+        assertEquals(1, allocations)
+
+        val e3 = cache.effectFor(2.0f)
+        assertTrue(e3 != null && e3 !== e1)
+        assertEquals(2, allocations)
+
+        var unsupportedAllocations = 0
+        val unsupported = LyricBlurCache(density = 2.75f, blurSupported = false) { radiusPx ->
+            unsupportedAllocations++
+            BlurEffect(radiusPx, radiusPx, TileMode.Decal)
+        }
+        assertNull(unsupported.effectFor(2.0f))
+        assertEquals(0, unsupportedAllocations)
     }
 }
 
