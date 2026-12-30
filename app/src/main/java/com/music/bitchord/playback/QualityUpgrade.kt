@@ -157,7 +157,7 @@ object QualityUpgrade {
         shelved[mediaId] = stream
         // The answer was yes. Recording it as a settled question is what would
         // stop [couldStillUpgrade] ever offering the track again.
-        asked -= mediaId
+        asked.remove(mediaId)
     }
 
     /** The upgrade already proved for [mediaId], if one ran out of track. */
@@ -392,7 +392,7 @@ object QualityUpgrade {
         // only by bitrate: judged as lossy, it would have a stereo FLAC cut in
         // over the mix the listener chose.
         if (NerdStats.isLosslessMime(playingMime) || NerdStats.isDolbyAtmosMime(playingMime)) {
-            asked += mediaId
+            asked[mediaId] = Long.MAX_VALUE
             // The codec is named because this line is a dead end — the track is
             // in [asked] by now and will never be offered an upgrade again — and
             // without it there is no way to tell a correct verdict from one
@@ -405,7 +405,7 @@ object QualityUpgrade {
             return false
         }
         if (target.title.isBlank()) {
-            asked += mediaId
+            asked[mediaId] = Long.MAX_VALUE
             return false
         }
         pending[mediaId] = Pending(target, inFlight = null, playing = playing)
