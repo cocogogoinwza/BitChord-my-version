@@ -44,9 +44,8 @@ class AddonSource(
     /** Holds the pick for this instance's life: changing it is an edit, and [SourceRegistry] rebuilds on one. */
     private val client = AddonClient(config.baseUrl, config.pickedQuality)
 
-    suspend fun prefetch(trackIds: List<String>) {
+    suspend fun prefetch(trackIds: List<String>): Boolean =
         client.prefetch(trackIds)
-    }
 
     /**
      * Rows this addon has recently handed over, by their own track id.
@@ -118,6 +117,32 @@ class AddonSource(
     /** The refusal [admitted] last logged a skip for, so a run of skips costs one line. */
     @Volatile
     private var loggedRefusal: String? = null
+
+    @Volatile
+    private var lastTransientFaultAtMs: Long = 0L
+
+    @Volatile
+    private var lastTransientFaultReason: String = ""
+
+    private fun recordIfTransient(failure: Throwable?) {
+        if (failure == null || failure is AddonNotFound) return
+        val msg = failure.message.orEmpty()
+        val isHttpTransient = msg.contains("HTTP 429") || msg.contains("HTTP 5")
+        val isTransient = failure is AddonUnavailable ||
+            failure is java.io.IOException ||
+            isHttpTransient ||
+            msg.contains("timed out", ignoreCase = true) ||
+            msg.contains("rate limit", ignoreCase = true)
+        if (!isTransient) return
+        lastTransientFaultReason = if (isHttpTransient) "httpError" else "timeout"
+        lastTransientFaultAtMs = System.nanoTime() / 1_000_000L
+    }
+
+    /** Returns the fault reason ("httpError" or "timeout") if a transient fault occurred at or after [sinceMs]. */
+    fun transientFaultSince(sinceMs: Long): String? {
+        val at = lastTransientFaultAtMs
+        return if (at >= sinceMs && at > 0L) lastTransientFaultReason else null
+    }
 
     /**
      * Reads the manifest (the client's cached copy when there is one) and
@@ -273,6 +298,7 @@ class AddonSource(
                 title = target?.title.orEmpty(),
                 artist = target?.artist.orEmpty(),
             ).getOrElse { failure ->
+                recordIfTransient(failure)
                 TrackLog.w(TAG, "${config.displayName}: search failed — ${failure.message}")
                 return@withContext emptyList()
             }
@@ -335,6 +361,7 @@ class AddonSource(
                 // search row had, else null so [SourceResolver] moves on.
                 val failure = result.exceptionOrNull()
                 if (failure !is AddonNotFound) {
+                    recordIfTransient(failure)
                     TrackLog.w(TAG, "${config.displayName}: stream failed for $trackId — ${failure?.message}")
                 }
                 return@withContext fromRow(trackId, tier)
@@ -445,6 +472,9 @@ class AddonSource(
             url = url,
             format = format,
             durationSec = rows[trackId]?.durationSec,
+            drmLicenseUrl = answer.resolvedLicenseUrl,
+            drmScheme = answer.drmScheme,
+            drmHeaders = answer.drmHeaders,
         )
     }
 

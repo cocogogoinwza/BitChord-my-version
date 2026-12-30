@@ -1268,7 +1268,11 @@ object AudioCache {
         }
         if (!DirectSourceGate.isActive() || StreamChoice.of(videoId) != null) return
         val key = keyFactory.buildCacheKey(DataSpec(uri))
-        if (!heldByYouTube(key) || isOffline()) return
+        if (!heldByYouTube(key)) return
+        if (isOffline()) {
+            TrackLog.d(TAG, "fallback->YouTube videoId=$videoId reason=offline", about = videoId)
+            return
+        }
         try {
             runBlocking<Unit>(TrackLog.about(videoId)) {
                 // The same hold the resolver applies, so a track prepared early
@@ -1285,13 +1289,29 @@ object AudioCache {
                 if (addon != null) {
                     dropYouTubeEntry(key, videoId)
                     // Pinned only once the Opus is really gone. Otherwise the
-                    // addon's file would continue it, and YouTube finishing its
-                    // own entry is the lesser loss.
+                    // addon's file would continue it, and letting YouTube serve
+                    // this single play WITHOUT pinning avoids locking the track
+                    // onto YouTube for 15 minutes because of a temporary reader lock.
                     if (!heldByYouTube(key)) {
                         StreamChoice.remember(videoId, addon, substituted = true)
                         return@runBlocking
                     }
+                    TrackLog.w(
+                        TAG,
+                        "fallback->YouTube videoId=$videoId reason=heldByYouTube(locked) — no 15m pin",
+                        about = videoId,
+                    )
+                    DirectSourceGate.startedOnYouTube(videoId, SourceResolver.targetIn(uri))
+                    return@runBlocking
                 }
+                val stillRunning = DirectSourceGate.stillLooking(videoId) != null
+                val transient = stillRunning || SourceResolver.wasLastLookupTransient(videoId)
+                val reason = if (stillRunning) "timeout" else (SourceResolver.lastMissReason(videoId) ?: "addonMiss")
+                TrackLog.d(
+                    TAG,
+                    "fallback->YouTube videoId=$videoId reason=$reason transient=$transient",
+                    about = videoId,
+                )
                 runCatching { StreamResolver.resolve(videoId) }
                     .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                     .getOrNull()
@@ -1300,6 +1320,7 @@ object AudioCache {
                             videoId,
                             SourceStream(url, headers = StreamResolver.mediaHeadersFor(url)),
                             substituted = false,
+                            ttlMs = if (transient) StreamChoice.TRANSIENT_TTL_MS else StreamChoice.TTL_MS,
                         )
                         DirectSourceGate.startedOnYouTube(videoId, SourceResolver.targetIn(uri))
                     }
@@ -1562,43 +1583,103 @@ object AudioCache {
      * instead, see [DirectSourceGate.startedOnYouTube].
      */
     fun prefetchDirect(upcoming: Upcoming) {
+        prefetchDirectWindow(next1 = upcoming, next2 = null)
+    }
+
+    /**
+     * Sequential 2-track rolling window for Direct Source Stream:
+     * - #2 ([next1]): full addon lookup + metadata pin + audio head preload if non-manifest.
+     * - #3 ([next2]): runs strictly AFTER #2 finishes; searches addon trackId and sends
+     *   POST /prefetch to warm the addon server's STREAM_CACHE (no audio download on device).
+     */
+    fun prefetchDirectWindow(next1: Upcoming?, next2: Upcoming?) {
         directJob?.cancel()
-        val id = upcoming.mediaId
-        // A source-backed row resolves through its own source when opened, and
-        // a downloaded or reverted track never reads this entry at all.
-        if (SourceRegistry.parseTrackKey(id) != null || id in Downloads.saved.value || OriginalVersion.isPinned(id)) {
+        if (next1 == null && next2 == null) {
             directJob = null
             return
         }
-        directJob = scope.launch(TrackLog.about(id)) {
-            if (StreamChoice.of(id) == null) {
-                val addon = runCatching { DirectSourceGate.lookup(id, upcoming.target) }
-                    .onFailure {
-                        if (it is kotlinx.coroutines.CancellationException) throw it
-                        TrackLog.d(TAG, "direct read-ahead lookup failed for $id: ${it.message}", about = id)
+        val primaryAbout = next1?.mediaId ?: next2!!.mediaId
+        directJob = scope.launch(TrackLog.about(primaryAbout)) {
+            if (next1 != null) {
+                val id = next1.mediaId
+                val skipNext1 = SourceRegistry.parseTrackKey(id) != null ||
+                    id in Downloads.saved.value ||
+                    OriginalVersion.isPinned(id)
+                if (!skipNext1) {
+                    if (StreamChoice.of(id) == null) {
+                        val addon = runCatching { DirectSourceGate.lookup(id, next1.target) }
+                            .onFailure {
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                TrackLog.d(TAG, "direct read-ahead lookup failed for $id: ${it.message}", about = id)
+                            }
+                            .getOrNull()
+                        if (addon != null && StreamChoice.of(id) == null) {
+                            // An addon pinned over YouTube's Opus from an earlier play
+                            // would have its head read straight off that Opus and its
+                            // rest streamed after it — see [settleDirectEntry]. The
+                            // Opus goes first, or the addon is not pinned at all and
+                            // playback's own open settles it.
+                            val key = cacheKeyOf(Uri.parse("bitchord://watch?v=$id"))
+                            if (heldByYouTube(key)) dropYouTubeEntry(key, id)
+                            if (!heldByYouTube(key)) {
+                                StreamChoice.remember(id, addon, substituted = true)
+                                TrackLog.d(
+                                    TAG,
+                                    "direct window #2 ready: $id (${addon.format.summary})",
+                                    about = id,
+                                )
+                            } else {
+                                TrackLog.d(
+                                    TAG,
+                                    "direct window #2 skipped pin (heldByYouTube locked): $id",
+                                    about = id,
+                                )
+                            }
+                        } else if (addon == null) {
+                            TrackLog.d(
+                                TAG,
+                                "direct window #2 miss/pending: $id reason=${SourceResolver.lastMissReason(id) ?: "pending"}",
+                                about = id,
+                            )
+                        }
+                    } else {
+                        TrackLog.d(TAG, "direct window #2 ready (cached): $id", about = id)
                     }
-                    .getOrNull()
-                    // Never pin YouTube Opus during background read-ahead:
-                    // if the addon lookup is still running past 15s, it keeps
-                    // running in DirectSourceGate.scope and playback's
-                    // lookupForPlayback() will join it directly instead of
-                    // hitting a stale YouTube StreamChoice.
-                    ?: return@launch
-                if (StreamChoice.of(id) == null) {
-                    // An addon pinned over YouTube's Opus from an earlier play
-                    // would have its head read straight off that Opus and its
-                    // rest streamed after it — see [settleDirectEntry]. The
-                    // Opus goes first, or the addon is not pinned at all and
-                    // playback's own open settles it.
-                    val key = cacheKeyOf(Uri.parse("bitchord://watch?v=$id"))
-                    if (heldByYouTube(key)) dropYouTubeEntry(key, id)
-                    if (heldByYouTube(key)) return@launch
-                    StreamChoice.remember(id, addon, substituted = true)
+                    val chosen = StreamChoice.of(id)
+                    if (chosen != null && !StreamContainer.isManifest(chosen.url)) {
+                        fetch(id, 0, PRELOAD_BYTES)
+                    }
                 }
             }
-            val chosen = StreamChoice.of(id)
-            if (chosen != null && !com.music.bitchord.playback.StreamContainer.isManifest(chosen.url)) {
-                fetch(id, 0, PRELOAD_BYTES)
+            if (next2 != null) {
+                val id3 = next2.mediaId
+                val skipNext2 = id3 in Downloads.saved.value ||
+                    OriginalVersion.isPinned(id3) ||
+                    next2.target.isVideo
+                if (!skipNext2) {
+                    if (StreamChoice.of(id3) != null || DirectSourceGate.isRecentlyWarmed(id3)) {
+                        TrackLog.d(TAG, "direct window #3 skipped (already cached/warmed): $id3", about = id3)
+                    } else {
+                        val parsed = SourceRegistry.parseTrackKey(id3)
+                        val warmedLabel = if (parsed != null) {
+                            val addon = SourceRegistry.instance(parsed.first) as? com.music.bitchord.data.sources.AddonSource
+                            val ok = addon != null && runCatching { addon.prefetch(listOf(parsed.second)) }
+                                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                                .getOrDefault(false)
+                            if (ok) "${addon?.displayName} trackId=${parsed.second}" else null
+                        } else {
+                            runCatching { SourceResolver.warmAddonServer(next2.target, id3) }
+                                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                                .getOrNull()
+                        }
+                        if (warmedLabel != null) {
+                            DirectSourceGate.markWarmed(id3)
+                            TrackLog.d(TAG, "direct window #3 warmed: $id3 via $warmedLabel", about = id3)
+                        } else {
+                            TrackLog.d(TAG, "direct window #3 warm missed: $id3", about = id3)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1667,6 +1748,7 @@ object AudioCache {
     private suspend fun cacheWholeOnce(videoId: String): Boolean {
         val total = runCatching { StreamResolver.contentLength(videoId) }.getOrNull()
             ?: return false
+        val key = cacheKeyOf(Uri.parse("bitchord://watch?v=$videoId"))
 
         var position = 0L
         while (position < total) {
@@ -1676,13 +1758,13 @@ object AudioCache {
             // now" case the guard in [fetchWhole] exists for.
             if (pendingQueue.firstOrNull() != videoId) return false
             val length = minOf(CHUNK_BYTES, total - position)
-            if (cache.getCachedBytes(videoId, position, length) < length) {
+            if (cache.getCachedBytes(key, position, length) < length) {
                 fetch(videoId, position, length)
                 // Written nowhere means the entry is held elsewhere; the rest
                 // of this pass would be just as wasted. See [fetch] for why
                 // this can be true even though the fetch just above returned
                 // without error.
-                if (cache.getCachedBytes(videoId, position, length) < length) return false
+                if (cache.getCachedBytes(key, position, length) < length) return false
             }
             position += length
         }
@@ -2391,20 +2473,20 @@ object AudioCache {
      * [CacheWriter] fetches only the gaps, so a range already partly on disk —
      * from a track played earlier, or skipped back to — costs only the rest.
      */
-    private suspend fun fetch(videoId: String, position: Long, length: Long) =
-        fetch(videoId, Uri.parse("bitchord://watch?v=$videoId"), position, length)
+    private suspend fun fetch(videoId: String, position: Long, length: Long) {
+        val uri = Uri.parse("bitchord://watch?v=$videoId")
+        fetch(cacheKeyOf(uri), uri, position, length)
+    }
 
     /**
      * [pinKey] forces the write to land under [cacheKey] instead of wherever
      * [keyFactory] would put it.
      *
-     * Worth spelling out because the two are not otherwise the same thing:
-     * [cacheKey] is only consulted for the "is this already here" check below,
-     * while the entry actually written is chosen by [keyFactory] from the spec —
-     * and [keyFactory] answers partly from the global substitution setting, not
-     * from what this request resolves to. A caller that knows exactly what it is
-     * fetching, as [requestAnalysisHead] does, is better off saying so than
-     * letting a global decide on its behalf.
+     * When [pinKey] is false, [keyFactory] decides the real entry name (for
+     * example `$videoId#alt` or `#alt-noatmos` for Direct Source addons). Both
+     * cache-hit checks below MUST inspect that same effective key, otherwise
+     * a Direct Source preload stops after its first 64 KiB probe or skips
+     * because of a plain YouTube cache entry.
      */
     private suspend fun fetch(
         cacheKey: String,
@@ -2414,7 +2496,8 @@ object AudioCache {
         pinKey: Boolean = false,
     ) {
         if (upstreamFactory == null) return
-        if (cache.getCachedBytes(cacheKey, position, length) >= length) return
+        val effectiveKey = if (pinKey) cacheKey else keyFactory.buildCacheKey(DataSpec(uri))
+        if (cache.getCachedBytes(effectiveKey, position, length) >= length) return
 
         // A cheap first knock rather than the whole range on the door.
         // Losing this entry to another writer isn't something
@@ -2431,10 +2514,10 @@ object AudioCache {
         // the cost, and only a probe that actually lands is worth following
         // with the rest of the range.
         if (length > LOCK_PROBE_BYTES) {
-            pull(cacheKey, uri, position, LOCK_PROBE_BYTES, pinKey)
-            if (cache.getCachedBytes(cacheKey, position, LOCK_PROBE_BYTES) < LOCK_PROBE_BYTES) return
+            pull(effectiveKey, uri, position, LOCK_PROBE_BYTES, pinKey)
+            if (cache.getCachedBytes(effectiveKey, position, LOCK_PROBE_BYTES) < LOCK_PROBE_BYTES) return
         }
-        pull(cacheKey, uri, position, length, pinKey)
+        pull(effectiveKey, uri, position, length, pinKey)
     }
 
     /** The actual network pull behind [fetch], unconditional and unchecked. */

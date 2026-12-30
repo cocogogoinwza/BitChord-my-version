@@ -3037,7 +3037,9 @@ fun NowPlayingScreen(
                 val portraitPlayerHazeActive = !frostOff && (
                     !(lyricsOpen || queueOpen) || !collapseDone || overlayOpen.value || mixing
                 )
-                val portraitQueueHazeActive = !frostOff && (queueOpen || queueDragging || lyricPicker.picking)
+                val portraitQueueHazeActive = !frostOff && (
+                    queueOpen || queueDragging || lyricPicker.picking || (lyricsOpen && collapseDone)
+                )
                 // One layer for all three, recorded for a shared lyrics card.
                 //
                 // And a source of the player's frost, under the sleeve and the
@@ -3958,6 +3960,7 @@ fun NowPlayingScreen(
                         // is not where the stats sit, nor where a drag should start.
                         Box(
                             modifier = Modifier
+                                .zIndex(1f)
                                 // Measured and placed at layout time rather than in
                                 // composition, so the collapse costs a layout pass and
                                 // not a recomposition per frame. Reports no height and
@@ -4290,6 +4293,7 @@ fun NowPlayingScreen(
                         // while the artwork runs full bleed around it.
                         Box(
                             modifier = Modifier
+                                .zIndex(1.5f)
                                 // The lambda overload deliberately: the Dp one reads
                                 // its arguments at composition, so an animated offset
                                 // recomposes and re-measures this Box once per frame.
@@ -4437,6 +4441,7 @@ fun NowPlayingScreen(
                         // ---- Title + menu ----
                         Row(
                             modifier = Modifier
+                                .zIndex(2f)
                                 .fillMaxWidth()
                                 // Collapsed, this row shares the header with the sleeve
                                 // rather than sitting under it, and the two are not the
@@ -4626,6 +4631,12 @@ fun NowPlayingScreen(
                         // header — which is its first frame of moving.
                         val lyricsPanelVisible = lyricsOpen && collapseDone
                         if (lyricsPanelVisible || playerPrewarmStage >= 2) {
+                            val translateShown = lyricsPanelVisible && lyricsControlsOpen
+                            val translateFade by animateFloatAsState(
+                                targetValue = if (translateShown) 1f else 0f,
+                                animationSpec = tween(if (translateShown) 220 else 160),
+                                label = "translateFade",
+                            )
                                 LyricsTranslationMotion(
                                     trigger = lyricsTranslation.transition,
                                     reduceMotion = lyricsTranslation.reduceMotion,
@@ -4668,27 +4679,69 @@ fun NowPlayingScreen(
                                         onPickLine = lyricPicker.pick,
                                         onTogglePick = lyricPicker.toggle,
                                         headerOverlap = HEADER_HEIGHT,
+                                        bottomClearanceFraction = { if (!lyricPicker.picking) translateFade else 0f },
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
                                 if (lyricsPanelVisible) {
-                                    // Claims sibling hit-testing over the mini-header band so tapping or
-                                    // dragging empty header whitespace cannot scroll the lyrics list or seek
-                                    // a faded row, while leaving events unconsumed so header controls
-                                    // (zIndex 0) and the sheet's downward dismiss drag work unchanged.
+                                    // Frosted translucent mini-header veil sitting above lyrics (-1f)
+                                    // and below artwork (1f) / title & buttons (2f). Uses lightweight
+                                    // Haze over the static backdrop on API 31+, falling back to a soft
+                                    // vertical scrim on older Android or when dynamic blur is reduced.
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(HEADER_HEIGHT)
-                                            .zIndex(-0.5f)
-                                            .pointerInput(Unit) {
-                                                awaitPointerEventScope {
-                                                    while (true) {
-                                                        awaitPointerEvent(PointerEventPass.Final)
+                                            .bleedHorizontally(PLAYER_GUTTER)
+                                            .height(HEADER_HEIGHT + 18.dp)
+                                            .zIndex(0.5f)
+                                            .then(
+                                                if (renderEffectBlurSupported && !frostOff) {
+                                                    Modifier.optimizedHazeEffect(
+                                                        state = queueHaze,
+                                                        style = HazeStyle(
+                                                            backgroundColor = Color.Transparent,
+                                                            tints = listOf(HazeTint(Color.Black.copy(alpha = 0.28f))),
+                                                            blurRadius = 8.dp,
+                                                            noiseFactor = 0f,
+                                                            fallbackTint = HazeTint(Color.Black.copy(alpha = 0.28f)),
+                                                        ),
+                                                    ) {
+                                                        inputScale = HazeInputScale.Fixed(0.33f)
+                                                        canDrawArea = { true }
+                                                        mask = Brush.verticalGradient(
+                                                            0.00f to Color.Black,
+                                                            0.72f to Color.Black,
+                                                            1.00f to Color.Transparent,
+                                                        )
                                                     }
-                                                }
-                                            },
-                                    )
+                                                } else {
+                                                    Modifier.background(
+                                                        Brush.verticalGradient(
+                                                            0.00f to Color.Black.copy(alpha = 0.30f),
+                                                            0.72f to Color.Black.copy(alpha = 0.26f),
+                                                            1.00f to Color.Transparent,
+                                                        ),
+                                                    )
+                                                },
+                                            ),
+                                    ) {
+                                        // Claims sibling hit-testing over the mini-header band so tapping or
+                                        // dragging empty header whitespace cannot scroll the lyrics list or seek
+                                        // a faded row, while leaving events unconsumed so header controls
+                                        // (zIndex 2f) and the sheet's downward dismiss drag work unchanged.
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(HEADER_HEIGHT)
+                                                .pointerInput(Unit) {
+                                                    awaitPointerEventScope {
+                                                        while (true) {
+                                                            awaitPointerEvent(PointerEventPass.Final)
+                                                        }
+                                                    }
+                                                },
+                                        )
+                                    }
                                 }
 
                             // Floated over the foot of the lyrics rather than placed in
@@ -4703,16 +4756,12 @@ fun NowPlayingScreen(
                             // for reading, and a control parked over the words when
                             // nobody asked for the controls is one more thing between
                             // the reader and them.
-                            val translateShown = lyricsPanelVisible && lyricsControlsOpen
-                            val translateFade by animateFloatAsState(
-                                targetValue = if (translateShown) 1f else 0f,
-                                animationSpec = tween(if (translateShown) 220 else 160),
-                                label = "translateFade",
-                            )
                             if (translateFade > 0.01f && !lyricPicker.picking) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
+                                        .zIndex(1f)
+                                        .padding(bottom = 4.dp)
                                         .graphicsLayer { alpha = translateFade },
                                 ) {
                                     // Not tappable on the way out: a disc at 20%
@@ -4725,6 +4774,8 @@ fun NowPlayingScreen(
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
+                                        .zIndex(1f)
+                                        .padding(bottom = 4.dp)
                                         .graphicsLayer { alpha = translateFade },
                                 ) {
                                     LyricsToggles(

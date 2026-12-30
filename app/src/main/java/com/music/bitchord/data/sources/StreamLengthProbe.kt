@@ -1,6 +1,7 @@
 package com.music.bitchord.data.sources
 
 import com.music.bitchord.data.Http
+import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -33,6 +34,7 @@ internal object StreamLengthProbe {
      * whole file's `Content-Length`; the body is closed unread.
      */
     suspend fun bytesOf(stream: SourceStream): Long? = withContext(Dispatchers.IO) {
+        if (StreamContainer.isManifest(stream.url)) return@withContext null
         try {
             val request = Request.Builder()
                 .url(stream.url)

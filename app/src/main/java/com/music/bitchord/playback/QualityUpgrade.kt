@@ -207,7 +207,7 @@ object QualityUpgrade {
         // YouTube won the race, so a 320kbps source never finished and never
         // played. [SourceResolver.upgradeFor] applies the real quality bar.
         if (target.title.isBlank() || target.isVideo ||
-            mediaId in refused ||
+            isRefused(mediaId) ||
             !SourceResolver.canSubstituteForYouTube()
         ) {
             inFlight?.cancel()
@@ -231,41 +231,62 @@ object QualityUpgrade {
     fun isPending(mediaId: String?) = mediaId != null && pending.containsKey(mediaId)
 
     /**
-     * Tracks whose upgrade broke the playback it was supposed to improve.
-     *
-     * A swapped-in stream that fails to serve its bytes costs a cut in the
-     * audio and a recovery, and the search that produced it is deterministic —
-     * ask again and the same catalogue returns the same dead URL. Nothing here
-     * expires on a timer: the entry is worth exactly as long as the player that
-     * broke on it, and [forgetLastSession] is what draws that line. It used to
-     * read "cleared with the rest when the process goes", which is a lifetime
-     * this map does not have — see there.
+     * Tracks whose upgrade broke the playback it was supposed to improve, mapped
+     * to expiry time (`Long.MAX_VALUE` for permanent refusal, short cooldown for
+     * transient timeout/network/429/5xx faults).
      */
-    private val refused = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val refused = ConcurrentHashMap<String, Long>()
 
-    /**
-     * Stops offering [mediaId] any further upgrades this session — its last
-     * one is what killed it. Called from the recovery path; see
-     * [PlaybackService][com.music.bitchord.playback.PlaybackService].
-     */
-    fun refuseUpgrades(mediaId: String) {
-        refused += mediaId
-        TrackLog.d(TAG, "$mediaId broke on its upgrade; no more swaps for it", about = mediaId)
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    private fun isRefused(mediaId: String): Boolean {
+        val expiresAt = refused[mediaId] ?: return false
+        if (expiresAt == Long.MAX_VALUE || nowMs() < expiresAt) return true
+        refused.remove(mediaId, expiresAt)
+        return false
     }
 
     /**
-     * Tracks that have already had their second look, whether it found
-     * anything or not.
-     *
-     * [pending] cannot answer this on its own, because [lookAgain] empties it
-     * as the question is asked: by the next progress sample a track that has
-     * been asked about and a track that was never a candidate look identical.
-     * That distinction costs nothing on the resolve path — nothing marks a
-     * track pending twice — but it is the whole difference for
-     * [adoptUnresolved], which is offered the same playing track every five
-     * seconds for as long as it lasts.
+     * Stops offering [mediaId] further upgrades permanently for this session,
+     * or only for [TRANSIENT_COOLDOWN_MS] when [transient] is true.
      */
-    private val asked = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    fun refuseUpgrades(mediaId: String, transient: Boolean = false) {
+        refused[mediaId] = if (transient) nowMs() + TRANSIENT_COOLDOWN_MS else Long.MAX_VALUE
+        TrackLog.d(
+            TAG,
+            if (transient) {
+                "$mediaId hit a transient upgrade failure; cooling down ${TRANSIENT_COOLDOWN_MS / 1000}s"
+            } else {
+                "$mediaId broke on its upgrade; no more swaps for it"
+            },
+            about = mediaId,
+        )
+    }
+
+    /**
+     * Tracks that have already had their second look, mapped to expiry time
+     * (`Long.MAX_VALUE` for genuine catalog miss, short cooldown for transient faults).
+     */
+    private val asked = ConcurrentHashMap<String, Long>()
+
+    private fun isAsked(mediaId: String): Boolean {
+        val expiresAt = asked[mediaId] ?: return false
+        if (expiresAt == Long.MAX_VALUE || nowMs() < expiresAt) return true
+        asked.remove(mediaId, expiresAt)
+        return false
+    }
+
+    /** Marks a transient lookup/audition failure so automatic upgrades can retry after cooldown. */
+    fun markTransientFailure(mediaId: String) {
+        asked[mediaId] = nowMs() + TRANSIENT_COOLDOWN_MS
+        TrackLog.d(
+            TAG,
+            "upgrade transient failure for $mediaId; allowing retry after ${TRANSIENT_COOLDOWN_MS / 1000}s",
+            about = mediaId,
+        )
+    }
+
+    private const val TRANSIENT_COOLDOWN_MS = 45_000L
 
     /**
      * Whether [mediaId] is worth *evaluating* for a second look, given that
@@ -285,7 +306,7 @@ object QualityUpgrade {
         // saying "this is the copy that was chosen" is the very thing being
         // overruled — see [askByHand].
         if (mediaId !in handAsked && uri.getQueryParameter(MARKER) != null) return false
-        if (mediaId in asked || mediaId in refused || pending.containsKey(mediaId)) return false
+        if (isAsked(mediaId) || isRefused(mediaId) || pending.containsKey(mediaId)) return false
         // Direct Source Stream never swaps an addon's answer on its own. A track
         // it had to start on YouTube is still looked for, as it is with the
         // setting off. Asking by hand always works: that is the listener
@@ -515,6 +536,7 @@ object QualityUpgrade {
                 waiting.target.copy(durationSec = effectiveDurationSec),
                 playing = waiting.playing,
                 servedBy = waiting.servedBy,
+                videoId = mediaId,
             ).also {
                 found = it
                 if (it != null && needsLosslessFollowUp(it.format)) {
@@ -529,34 +551,13 @@ object QualityUpgrade {
             }
         } finally {
             if (answered) {
-                // The question has now been asked, whatever the answer. Leaving
-                // it pending would re-run the whole search on every pause and
-                // resume, and leaving it out of [asked] would let
-                // [adoptUnresolved] offer the same track again at the next
-                // progress sample.
                 pending.remove(mediaId)
-                asked += mediaId
+                asked[mediaId] = if (found == null && SourceResolver.wasLastLookupTransient(mediaId)) {
+                    nowMs() + TRANSIENT_COOLDOWN_MS
+                } else {
+                    Long.MAX_VALUE
+                }
             }
-            // Otherwise the search was cancelled — the queue moved on while it
-            // was still running — and *nothing was learned*. The track is left
-            // exactly as it was found: still pending, still worth asking about
-            // if the listener comes back to it.
-            //
-            // It was not, and that was the single biggest hole in this feature.
-            // Two seconds on another track was enough to record a search that
-            // never finished as a settled "nothing better exists", and the
-            // track then played on at its original bitrate for the rest of the
-            // session with no badge, no search and no way back:
-            //
-            // ```
-            //   21:36:44  'double take' … looking for a better copy
-            //   21:36:46  TIMING track selected: e-9zmBhCfmk
-            //   21:36:48  TIMING track selected: IYOfGK5Zos4   ← and nothing
-            // ```
-            //
-            // Only a *no* ends the race here. A yes leaves the badge up for
-            // the caller to close out when the swap it describes has actually
-            // happened — see this function's own documentation.
             if (found == null) NerdStats.onLosslessRaceEnd(mediaId)
         }
     }
@@ -601,7 +602,7 @@ object QualityUpgrade {
      */
     fun onPlaybackStarted(mediaId: String, rendition: String?) {
         if (rendition != null) return
-        asked -= mediaId
+        asked.remove(mediaId)
     }
 
     /**
@@ -653,11 +654,11 @@ object QualityUpgrade {
      * populated registry — so the verdict is read directly to keep the scoping
      * of [asked] testable without standing a source list up around it.
      */
-    internal fun hasAnsweredFor(mediaId: String): Boolean = mediaId in asked
+    internal fun hasAnsweredFor(mediaId: String): Boolean = isAsked(mediaId)
 
     /** Test seam: puts [mediaId] in the state a completed second look leaves it. */
     internal fun markAnsweredForTest(mediaId: String) {
-        asked += mediaId
+        asked[mediaId] = Long.MAX_VALUE
     }
 
     /** Abandons the second look for [mediaId] — the queue has moved on. */
@@ -710,8 +711,8 @@ object QualityUpgrade {
      */
     fun askByHand(mediaId: String) {
         handAsked += mediaId
-        asked -= mediaId
-        refused -= mediaId
+        asked.remove(mediaId)
+        refused.remove(mediaId)
     }
 
     /**
@@ -804,7 +805,7 @@ object QualityUpgrade {
     fun continueAfterLossySwap(mediaId: String): Boolean {
         val next = followUps.remove(mediaId) ?: return false
         pending[mediaId] = next
-        asked -= mediaId
+        asked.remove(mediaId)
         NerdStats.onLosslessRaceStart(mediaId)
         return true
     }

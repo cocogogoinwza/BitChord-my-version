@@ -17,7 +17,7 @@ class AppleMusicDrmCallback(
     private val userToken: String,
     private val adamId: String,
     private val keyUri: String,
-    private val licenseUrl: String = "https://coco-am-proxy.onrender.com/my-secret-1234/license",
+    private val licenseUrl: String = "",
     private val certUrl: String = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/widevineCert",
 ) : MediaDrmCallback {
 
@@ -88,7 +88,9 @@ class AppleMusicDrmCallback(
             put("user-initiated", true)
         }.toString()
 
-        val targetUrl = request.licenseServerUrl.takeIf { it.isNotBlank() } ?: licenseUrl
+        val targetUrl = request.licenseServerUrl.takeIf { it.isNotBlank() }
+            ?: licenseUrl.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Missing Widevine license URL in DRM config/manifest")
         Log.d(TAG, "POST $targetUrl (adamId=$adamId)")
         val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"

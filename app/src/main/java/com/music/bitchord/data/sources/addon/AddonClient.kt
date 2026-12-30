@@ -53,7 +53,12 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
     private val calls = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val manifests = SharedCalls<AddonManifest>(MANIFEST_TTL_MS, calls, ::logReuse)
-    private val searches = SharedCalls<AddonSearchResponse>(SEARCH_TTL_MS, calls, ::logReuse)
+    private val searches = SharedCalls<AddonSearchResponse>(
+        SEARCH_TTL_MS,
+        calls,
+        ::logReuse,
+        ttlFor = { response -> if (response.tracks.isEmpty()) EMPTY_SEARCH_TTL_MS else SEARCH_TTL_MS },
+    )
     private val streams = SharedCalls<AddonStream>(STREAM_TTL_MS, calls, ::logReuse)
 
     private fun logReuse(line: String) = TrackLog.d(TAG, line)
@@ -194,9 +199,9 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         trackIds: List<String>,
         tier: String = "LOSSLESS",
         stereoOnly: Boolean = false,
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         val ids = trackIds.filter { it.isNotBlank() }.distinct().take(3)
-        if (ids.isEmpty()) return@withContext
+        if (ids.isEmpty()) return@withContext false
         runCatching {
             val params = settingsFor(tier, stereoOnly)
             val url = endpoint(listOf("prefetch"), params)
@@ -211,8 +216,8 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                 .apply { auth.forEach { (k, v) -> header(k, v) } }
                 .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { }
-        }
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
     }
 
     suspend fun stream(trackId: String, tier: String, stereoOnly: Boolean = false): Result<AddonStream> {
@@ -645,6 +650,9 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
 
         /** Whether a catalogue holds a recording is not a fact that turns over minute to minute. */
         const val SEARCH_TTL_MS = 10 * 60 * 1000L
+
+        /** Short TTL for empty search responses so temporary backend hiccups recover quickly. */
+        const val EMPTY_SEARCH_TTL_MS = 20 * 1000L
 
         /**
          * How long a stream URL is reused — short, because its expiry is not

@@ -7,6 +7,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
+import com.music.bitchord.data.sources.addon.AddonUnavailable
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -14,6 +15,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Turns a queued track into an openable stream, using whichever source can
@@ -42,6 +45,56 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
+    private const val MISS_ENTRIES_KEPT = 64
+    private const val TRANSIENT_FAULT_TTL_MS = 60_000L
+
+    private val missReasons = ConcurrentHashMap<String, String>()
+    private val transientFaults = ConcurrentHashMap<String, Long>()
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    private fun pruneDiagnostics() {
+        if (missReasons.size > MISS_ENTRIES_KEPT) missReasons.clear()
+        if (transientFaults.size > MISS_ENTRIES_KEPT) {
+            val cutoff = nowMs() - TRANSIENT_FAULT_TTL_MS
+            transientFaults.entries.removeIf { it.value < cutoff }
+            if (transientFaults.size > MISS_ENTRIES_KEPT) transientFaults.clear()
+        }
+    }
+
+    private fun recordMiss(videoId: String?, reason: String, transient: Boolean = false) {
+        if (videoId.isNullOrBlank()) return
+        pruneDiagnostics()
+        missReasons[videoId] = reason
+        if (transient) {
+            transientFaults[videoId] = nowMs()
+        }
+    }
+
+    private fun clearFault(videoId: String?) {
+        if (videoId.isNullOrBlank()) return
+        missReasons.remove(videoId)
+        transientFaults.remove(videoId)
+    }
+
+    fun lastMissReason(videoId: String): String? = missReasons[videoId]
+
+    fun wasLastLookupTransient(videoId: String): Boolean {
+        val at = transientFaults[videoId] ?: return false
+        val fresh = nowMs() - at <= TRANSIENT_FAULT_TTL_MS
+        if (!fresh) transientFaults.remove(videoId, at)
+        return fresh
+    }
+
+    private fun isTransientThrowable(e: Throwable): Boolean {
+        val msg = e.message.orEmpty()
+        return e is AddonUnavailable ||
+            e is IOException ||
+            msg.contains("HTTP 429") ||
+            msg.contains("HTTP 5") ||
+            msg.contains("timed out", ignoreCase = true) ||
+            msg.contains("rate limit", ignoreCase = true)
+    }
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -433,10 +486,22 @@ object SourceResolver {
     suspend fun directStream(
         target: TrackMatcher.Target,
         lengthOf: (suspend () -> Int?)? = null,
+        videoId: String? = null,
     ): SourceStream? = coroutineScope {
-        if (target.title.isBlank() || target.isVideo) return@coroutineScope null
+        if (target.title.isBlank()) {
+            recordMiss(videoId, "blankTitle")
+            return@coroutineScope null
+        }
+        if (target.isVideo) {
+            recordMiss(videoId, "isVideo")
+            return@coroutineScope null
+        }
         val addons = directAddons()
-        if (addons.isEmpty()) return@coroutineScope null
+        if (addons.isEmpty()) {
+            recordMiss(videoId, "noAddon")
+            return@coroutineScope null
+        }
+        clearFault(videoId)
         // Never allowed to fail: a child of this scope that throws takes the
         // addon search down with it, and a missing runtime is not worth that.
         val length = lengthOf?.takeIf { target.durationSec == null }?.let { fetch ->
@@ -462,17 +527,67 @@ object SourceResolver {
                 driftSec = upgradeSlackSec(),
                 lengthLater = length?.let { pending -> { pending.await() } },
                 checkFileLength = true,
+                videoId = videoId,
             )
         } finally {
             length?.cancel()
         }
-        val (source, stream) = found ?: return@coroutineScope null
+        val (source, stream) = found ?: run {
+            if (videoId != null && missReasons[videoId] == null) {
+                recordMiss(videoId, "addonMiss")
+            }
+            return@coroutineScope null
+        }
+        clearFault(videoId)
         TrackLog.d(
             TAG,
             "direct: '${target.title}' from ${source.displayName} at ${stream.format.summary}" +
                 if (stream.belowRequest) " (below request)" else "",
         )
         stream
+    }
+
+    /**
+     * Searches direct addons for [target] and asks the winning addon server to
+     * warm its STREAM_CACHE for the matched trackId (no audio bytes downloaded
+     * to this device). Returns a short log label when warmed, or null on miss.
+     */
+    internal suspend fun warmAddonServer(target: TrackMatcher.Target, videoId: String): String? {
+        if (target.title.isBlank() || target.isVideo) return null
+        val addons = directAddons().filterIsInstance<AddonSource>()
+        if (addons.isEmpty()) return null
+        val request = requestForNow()
+        val slackSec = upgradeSlackSec()
+        for (source in addons) {
+            for (query in TrackMatcher.queries(target)) {
+                val candidates = attempt(source, videoId) {
+                    source.search(
+                        query,
+                        limit = MATCH_CANDIDATES,
+                        waitForAll = false,
+                        request = request,
+                        target = target,
+                    )
+                } ?: break
+                var matches = TrackMatcher.ranked(candidates, target)
+                if (target.artist.isNotBlank()) {
+                    matches = matches.filter { TrackMatcher.sharesArtist(target.artist, it.artist) }
+                }
+                val best = if (target.durationSec != null) {
+                    matches.firstOrNull {
+                        TrackMatcher.withinSeconds(it, target, slackSec, allowMissingCandidateDuration = true)
+                    }
+                } else {
+                    matches.firstOrNull()
+                } ?: continue
+                val rawTrackId = SourceRegistry.parseTrackKey(best.videoId)?.second ?: continue
+                val warmed = attempt(source, videoId) { source.prefetch(listOf(rawTrackId)) } == true
+                if (warmed) {
+                    return "${source.displayName} trackId=$rawTrackId"
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -594,11 +709,24 @@ object SourceResolver {
         target: TrackMatcher.Target,
         playing: StreamFormat? = null,
         servedBy: String? = null,
+        videoId: String? = null,
     ): SourceStream? {
-        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return null
+        if (target.title.isBlank()) {
+            recordMiss(videoId, "blankTitle")
+            return null
+        }
+        if (target.durationSec == null) {
+            recordMiss(videoId, "missingDuration")
+            return null
+        }
+        if (target.isVideo) {
+            recordMiss(videoId, "isVideo")
+            return null
+        }
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
+        clearFault(videoId)
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //
@@ -635,6 +763,7 @@ object SourceResolver {
             strictLength = true,
             requireSharedArtist = true,
             driftSec = upgradeSlackSec(),
+            videoId = videoId,
         ) { candidate, stream ->
             worthSwapping(stream.format, playing).also { worth ->
                 // Named rather than skipped silently. This is the one refusal
@@ -651,7 +780,13 @@ object SourceResolver {
                     )
                 }
             }
-        } ?: return null
+        } ?: run {
+            if (videoId != null && missReasons[videoId] == null) {
+                recordMiss(videoId, "addonMiss")
+            }
+            return null
+        }
+        clearFault(videoId)
         TrackLog.d(TAG, "upgrade found: '${target.title}' at ${chosen.format.summary} from ${source.displayName}")
         return chosen
     }
@@ -1092,6 +1227,7 @@ object SourceResolver {
         timeoutMs: Long? = null,
         strictOrder: Boolean = true,
         perSourceTimeoutMs: Long? = PER_SOURCE_TIMEOUT_MS,
+        videoId: String? = null,
         accept: (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? = coroutineScope {
         val until = timeoutMs?.let { System.nanoTime() + it * 1_000_000 }
@@ -1116,6 +1252,7 @@ object SourceResolver {
                         driftSec,
                         lengthLater,
                         checkFileLength,
+                        videoId = videoId,
                     )?.let { refine(source, it) }
                 }
                 val stream = if (stepLimit == null) {
@@ -1126,6 +1263,7 @@ object SourceResolver {
                         lookup().also { timedOut = false }
                     }.also {
                         if (timedOut) {
+                            recordMiss(videoId, "timeout", transient = true)
                             TrackLog.w(
                                 TAG,
                                 "${source.displayName} timed out after ${stepLimit}ms; trying next source",
@@ -1154,6 +1292,7 @@ object SourceResolver {
                         driftSec,
                         lengthLater,
                         checkFileLength,
+                        videoId = videoId,
                     )?.let { refine(source, it) }
                 }
             }
@@ -1241,10 +1380,12 @@ object SourceResolver {
         driftSec: Int = UPGRADE_DRIFT_SEC,
         lengthLater: (suspend () -> Int?)? = null,
         checkFileLength: Boolean = false,
+        videoId: String? = null,
     ): SourceStream? {
         var matchOn = target
         for (query in TrackMatcher.queries(target)) {
-            val candidates = attempt(source) {
+            val callStartedAtMs = nowMs()
+            val candidates = attempt(source, videoId) {
                 source.search(
                     query,
                     limit = MATCH_CANDIDATES,
@@ -1256,6 +1397,12 @@ object SourceResolver {
                     target = target,
                 )
             } ?: return null
+            if (candidates.isEmpty()) {
+                (source as? AddonSource)?.transientFaultSince(callStartedAtMs)?.let { fault ->
+                    recordMiss(videoId, fault, transient = true)
+                    return null
+                }
+            }
             // A runtime the queue row never carried, looked up beside the
             // search by the caller and asked for only now that the search has
             // answered — so waiting on it costs the difference, if any, and
@@ -1301,8 +1448,22 @@ object SourceResolver {
             // nothing else is worth cutting a listener's audio for — or filing
             // on their device under the name of the track they asked for.
             if (strict) {
-                val (sameLength, otherLength) = matches.partition {
-                    TrackMatcher.withinSeconds(it, matchOn, driftSec)
+                val (explicitLength, noDuration) = matches.partition {
+                    TrackMatcher.secondsOf(it.durationText) != null
+                }
+                val (sameLength, otherLength) = explicitLength.partition {
+                    TrackMatcher.withinSeconds(it, matchOn, driftSec, allowMissingCandidateDuration = false)
+                }
+                val missingDuration = noDuration.filter {
+                    matchOn.artist.isBlank() || TrackMatcher.sharesArtist(matchOn.artist, it.artist)
+                }
+                if (missingDuration.isNotEmpty()) {
+                    TrackLog.w(
+                        TAG,
+                        "${source.displayName}: ${missingDuration.size} match(es) for '${matchOn.title}' " +
+                            "missing duration; keeping after title+artist match: " +
+                            missingDuration.joinToString { "'${it.title}' by '${it.artist}'" },
+                    )
                 }
                 // Named rather than dropped silently: a copy refused for its
                 // length reads in the log exactly like a source that never had
@@ -1315,7 +1476,10 @@ object SourceResolver {
                             otherLength.joinToString { "'${it.title}' ${it.durationText ?: "?"}" },
                     )
                 }
-                matches = sameLength
+                matches = sameLength + missingDuration
+                if (matches.isEmpty() && otherLength.isNotEmpty()) {
+                    recordMiss(videoId, "strictLength")
+                }
             }
             if (matches.isEmpty()) continue
             return streamBest(
@@ -1330,6 +1494,7 @@ object SourceResolver {
                 // Only the patient lookups can afford to open more than one row.
                 compareRows = waitForAll,
                 checkFileLength = checkFileLength,
+                videoId = videoId,
             )
         }
         return null
@@ -1440,6 +1605,7 @@ object SourceResolver {
         sameLengthSec: Int = SAME_RECORDING_SEC,
         compareRows: Boolean = false,
         checkFileLength: Boolean = false,
+        videoId: String? = null,
     ): SourceStream? {
         val wantsLossless = request is StreamRequest.Lossless
         val ordered = preferred(matches, target, wantsLossless, sameLengthSec)
@@ -1452,7 +1618,13 @@ object SourceResolver {
                 if (best.format.isDolbyAtmos || match.sourceQuality != ModuleSource.LOSSLESS) break
             }
             val trackId = SourceRegistry.parseTrackKey(match.videoId)?.second ?: match.videoId
-            val opened = attempt(source) { source.stream(trackId, request) } ?: continue
+            val callStartedAtMs = nowMs()
+            val opened = attempt(source, videoId) { source.stream(trackId, request) } ?: run {
+                (source as? AddonSource)?.transientFaultSince(callStartedAtMs)?.let { fault ->
+                    recordMiss(videoId, fault, transient = true)
+                }
+                continue
+            }
             // The row this URL came from knows how long the recording is; the
             // URL itself doesn't. Carried along so a caller swapping this into
             // a track already playing can check it — see [SourceStream.durationSec].
@@ -1462,7 +1634,7 @@ object SourceResolver {
             )
             // Dropped outright, not kept as a floor: a clip is not a lesser
             // copy of the recording, it is not the recording.
-            if (checkFileLength && cutShort(source, match, stream, target)) continue
+            if (checkFileLength && cutShort(source, match, stream, target, videoId)) continue
             val served = stream.format
             if (!wantsLossless || served.isLossless == true || served.isDolbyAtmos || served.statesNothingLossy) {
                 TrackLog.d(
@@ -1512,11 +1684,13 @@ object SourceResolver {
         match: Song,
         stream: SourceStream,
         target: TrackMatcher.Target,
+        videoId: String? = null,
     ): Boolean {
         val expectedSec = target.durationSec ?: TrackMatcher.secondsOf(match.durationText) ?: return false
         if (StreamContainer.isManifest(stream.url)) return false
         val bytes = StreamLengthProbe.bytesOf(stream) ?: return false
         if (!StreamLengthProbe.tooShort(bytes, stream.format, expectedSec, upgradeSlackSec())) return false
+        recordMiss(videoId, "fileLengthProbe")
         TrackLog.w(
             TAG,
             "${source.displayName} served ${bytes / 1024}kB of ${stream.format.summary} for " +
@@ -1593,11 +1767,20 @@ object SourceResolver {
     private fun remainingMs(until: Long): Long =
         ((until - System.nanoTime()) / 1_000_000).coerceAtLeast(0)
 
-    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? = try {
+    private suspend fun <T> attempt(
+        source: MusicSource,
+        videoId: String? = null,
+        block: suspend () -> T,
+    ): T? = try {
         block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
+        if (isTransientThrowable(e)) {
+            val msg = e.message.orEmpty()
+            val reason = if (msg.contains("HTTP 429") || msg.contains("HTTP 5")) "httpError" else "timeout"
+            recordMiss(videoId, reason, transient = true)
+        }
         TrackLog.w(TAG, "${source.displayName} failed: ${e.javaClass.simpleName}: ${e.message}")
         null
     }
@@ -1673,9 +1856,10 @@ object SourceResolver {
     /**
      * Per-source time budget when walking multiple sources strictly in rank
      * order. Long enough for an ordinary search + stream round trip on a
-     * healthy addon, short enough that a hung higher-ranked source yields to
-     * the next source inside DirectSourceGate's 45s playback wait. Not applied
-     * when only a single source is queried.
+     * healthy addon (or Render cold start / Atmos twin lookup), short enough
+     * that a hung higher-ranked source yields to the next source inside
+     * DirectSourceGate's 45s playback wait. Not applied when only a single
+     * source is queried.
      */
-    internal const val PER_SOURCE_TIMEOUT_MS = 20_000L
+    internal const val PER_SOURCE_TIMEOUT_MS = 32_000L
 }

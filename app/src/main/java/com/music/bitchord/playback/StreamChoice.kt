@@ -1,6 +1,7 @@
 package com.music.bitchord.playback
 
 import android.os.SystemClock
+import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.sources.SourceStream
 import java.util.concurrent.ConcurrentHashMap
 
@@ -49,7 +50,12 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object StreamChoice {
 
-    private class Choice(val stream: SourceStream, val at: Long, val substituted: Boolean)
+    private class Choice(
+        val stream: SourceStream,
+        val at: Long,
+        val expiresAtMs: Long,
+        val substituted: Boolean,
+    )
 
     private val chosen = ConcurrentHashMap<String, Choice>()
 
@@ -60,8 +66,8 @@ object StreamChoice {
      */
     fun of(videoId: String): SourceStream? {
         val choice = chosen[videoId] ?: return null
-        if (SystemClock.elapsedRealtime() - choice.at > TTL_MS) {
-            chosen.remove(videoId)
+        if (SystemClock.elapsedRealtime() >= choice.expiresAtMs) {
+            chosen.remove(videoId, choice)
             return null
         }
         return choice.stream
@@ -76,28 +82,20 @@ object StreamChoice {
      *   unplayable has somewhere else to fall back to, and a YouTube stream
      *   that fails has not.
      */
-    fun remember(videoId: String, stream: SourceStream, substituted: Boolean) {
+    fun remember(
+        videoId: String,
+        stream: SourceStream,
+        substituted: Boolean,
+        ttlMs: Long = TTL_MS,
+    ) {
+        val now = SystemClock.elapsedRealtime()
         if (chosen.size >= MAX_REMEMBERED) {
-            // Drop what can no longer be honoured, and only then the oldest of
-            // what can. This used to `clear()`, which is the one eviction
-            // capable of causing the corruption this class exists to prevent:
-            // every live entry is a promise that a half-filled cache entry will
-            // be finished by the stream that started filling it, and emptying
-            // the map frees *all* of those entries to be finished by a
-            // different server instead.
-            //
-            // Harmless while only playback wrote here — an entry was made and
-            // consumed within one track. Read-ahead now pins the next track
-            // before it is reached and caches its bytes on the strength of that
-            // pin, so a promise can outlive several other tracks' worth of
-            // entries, and the blunt version became reachable.
-            val now = SystemClock.elapsedRealtime()
-            chosen.entries.removeIf { now - it.value.at > TTL_MS }
+            chosen.entries.removeIf { now >= it.value.expiresAtMs }
             if (chosen.size >= MAX_REMEMBERED) {
                 chosen.minByOrNull { it.value.at }?.let { chosen.remove(it.key) }
             }
         }
-        chosen[videoId] = Choice(stream, SystemClock.elapsedRealtime(), substituted)
+        chosen[videoId] = Choice(stream, at = now, expiresAtMs = now + ttlMs, substituted = substituted)
     }
 
     /**
@@ -139,68 +137,49 @@ object StreamChoice {
     }
 
     /**
-     * Tracks whose substituted stream refused to serve its bytes, and when.
-     *
-     * [forget] alone is not enough to recover from one. The search behind a
-     * substitution is deterministic — the same module, asked the same query for
-     * the same tier, answers with the same URL — and it is also *fast*, because
-     * by the second attempt its index and its module are cached. So a retry
-     * that is free to substitute again wins the race against YouTube by the
-     * same margin it won it the first time, and resolves straight back to the
-     * URL that just failed. Three attempts of that is a track that never plays
-     * at all, while a working YouTube URL sits in
-     * [StreamResolver][com.music.bitchord.data.innertube.StreamResolver]'s cache
-     * unused.
-     *
-     * ### Why this expires
-     *
-     * The first version of this held a refusal for the life of the process, on
-     * the reasoning that a deterministic search deserves a permanent answer.
-     * Nothing measured supports going that far. What still reaches here is a URL
-     * that was well formed and would not serve anyway, and the ordinary causes
-     * of that — a signature that expired between minting and use, a backend
-     * having a bad minute — clear up by themselves. Held forever, one of those
-     * would cost the lossless copy of every track it touched for the rest of the
-     * session: a real loss traded against an unproven gain. So the refusal is a
-     * cooling-off period, not a verdict — long enough to get the track playing
-     * and keep it playing, short enough to ask again in the same sitting.
-     *
-     * Most of what used to arrive here doesn't any more: [ModuleSource.malformed]
-     * rejects a URL carrying its own origin twice before anything tries to play
-     * it. This is the net under that, for the failures only playback can find.
+     * Tracks whose substituted stream refused to serve its bytes, and when the
+     * cooling-off period expires.
      */
     private val refusedSubstitutes = ConcurrentHashMap<String, Long>()
 
     /**
-     * Stops [videoId] being substituted for [REFUSAL_MS], and sends it to
-     * YouTube instead. Called from the recovery path; see
-     * [PlaybackService.recoverFrom].
+     * Stops [videoId] being substituted for [REFUSAL_MS] (or [TRANSIENT_REFUSAL_MS]
+     * for transient timeout/network/429/5xx faults), sending it to YouTube instead.
      */
-    fun refuseSubstitutes(videoId: String) {
-        if (refusedSubstitutes.size >= MAX_REMEMBERED) refusedSubstitutes.clear()
-        refusedSubstitutes[videoId] = SystemClock.elapsedRealtime()
+    fun refuseSubstitutes(videoId: String, transient: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (refusedSubstitutes.size >= MAX_REMEMBERED) {
+            refusedSubstitutes.entries.removeIf { now >= it.value }
+            if (refusedSubstitutes.size >= MAX_REMEMBERED) refusedSubstitutes.clear()
+        }
+        val windowMs = if (transient) TRANSIENT_REFUSAL_MS else REFUSAL_MS
+        refusedSubstitutes[videoId] = now + windowMs
+        TrackLog.d(
+            "BitChord",
+            "substitute cooldown for $videoId: ${windowMs / 1000}s (transient=$transient)",
+            about = videoId,
+        )
     }
 
     /** Whether a substitution has broken [videoId] recently enough to still count. */
     fun substitutesRefused(videoId: String): Boolean {
-        val at = refusedSubstitutes[videoId] ?: return false
-        if (SystemClock.elapsedRealtime() - at <= REFUSAL_MS) return true
-        refusedSubstitutes.remove(videoId)
+        val expiresAt = refusedSubstitutes[videoId] ?: return false
+        if (SystemClock.elapsedRealtime() < expiresAt) return true
+        refusedSubstitutes.remove(videoId, expiresAt)
         return false
     }
 
     /** Long enough to outlast any one play, far short of any signed URL's life. */
-    private const val TTL_MS = 15 * 60 * 1000L
+    const val TTL_MS = 15 * 60 * 1000L
 
-    /**
-     * How long a track stays off substitution after one broke it.
-     *
-     * Comfortably longer than the recovery it exists to protect — the retry
-     * happens within seconds — and longer than a play of the track, so nothing
-     * swaps back mid-song. Short enough that a module which was briefly
-     * returning bad URLs gets another chance inside the same listening session.
-     */
+    /** Short pin for transient fallback/misses so addons get retried soon. */
+    const val TRANSIENT_TTL_MS = 45_000L
+
+    /** Cooling-off period after a permanent substitute failure. */
     private const val REFUSAL_MS = 10 * 60 * 1000L
+
+    /** Short cooldown after a transient timeout, network, 429, or 5xx failure. */
+    private const val TRANSIENT_REFUSAL_MS = 45_000L
 
     private const val MAX_REMEMBERED = 32
 }

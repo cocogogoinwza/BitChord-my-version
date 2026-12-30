@@ -85,38 +85,95 @@ object DirectSourceGate {
         AppSettings.directSourceStream.value && !ListenTogether.state.value.inParty &&
             SourceResolver.directAddons().isNotEmpty()
 
-    private data class Open(val playing: Set<String>, val next: String?)
+    private data class Open(val playing: Set<String>, val next: String?, val warm: String? = null)
 
-    private val open = MutableStateFlow(Open(emptySet(), null))
+    private val open = MutableStateFlow(Open(emptySet(), null, null))
 
     /**
      * What is audible right now: the session's track and, mid-crossfade, the
      * other player's. Main thread. A change closes the window on whatever was
-     * next, so a skip never inherits the previous track's read-ahead.
+     * next or warm, so a skip never inherits the previous track's read-ahead.
      *
      * @return whether anything changed.
      */
     fun onPlaying(mediaIds: Set<String>): Boolean {
         val now = open.value
         if (now.playing == mediaIds) return false
-        open.value = Open(mediaIds, now.next?.takeIf { it in mediaIds })
+        open.value = Open(mediaIds, now.next?.takeIf { it in mediaIds }, null)
         return true
     }
 
     /** Opens the window on [mediaId]. Returns false when it was already open. */
-    fun openNext(mediaId: String): Boolean {
+    fun openNext(mediaId: String): Boolean = openWindow(mediaId, open.value.warm)
+
+    /**
+     * Updates the rolling 2-track window: [nextId] (#2, ready) and [warmId]
+     * (#3, server-side warm only). Returns false when neither changed.
+     */
+    fun openWindow(nextId: String?, warmId: String?): Boolean {
         val now = open.value
-        if (now.next == mediaId || mediaId in now.playing) return false
-        open.value = now.copy(next = mediaId)
+        val admittedNext = nextId?.takeUnless { it in now.playing }
+        val admittedWarm = warmId?.takeUnless { it in now.playing || it == admittedNext }
+        if (now.next == admittedNext && now.warm == admittedWarm) return false
+        open.value = now.copy(next = admittedNext, warm = admittedWarm)
         return true
     }
 
+    /** Current (next #2, warm #3) window IDs. */
+    fun currentWindow(): Pair<String?, String?> {
+        val now = open.value
+        return now.next to now.warm
+    }
+
+    /** Only playing and #2 are admitted to download audio; #3 is warmed on the addon server only. */
     private fun Open.admits(mediaId: String) = mediaId in playing || mediaId == next
 
-    /** Media IDs currently playing or already admitted as next, so reordering preserves live streams. */
+    /** Media IDs currently playing, next (#2), or warm (#3), so reordering preserves live window work. */
     fun activeIds(): Set<String> {
         val now = open.value
-        return if (now.next != null) now.playing + now.next else now.playing
+        return buildSet {
+            addAll(now.playing)
+            now.next?.let(::add)
+            now.warm?.let(::add)
+        }
+    }
+
+    /** Cancels and removes any in-flight lookup whose videoId is not in [keepIds]. */
+    fun cancelOutside(keepIds: Set<String>): List<String> {
+        val cancelled = mutableListOf<String>()
+        for ((id, lookup) in lookups.entries.toList()) {
+            if (id in keepIds) continue
+            if (lookups.remove(id, lookup)) {
+                lookup.work.cancel()
+                cancelled += id
+            }
+        }
+        return cancelled
+    }
+
+    private const val WARMED_KEPT = 64
+    private const val WARMED_TTL_MS = 5 * 60_000L
+
+    private val warmedServer = object : LinkedHashMap<String, Long>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > WARMED_KEPT
+    }
+
+    fun isRecentlyWarmed(videoId: String): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return synchronized(warmedServer) {
+            val at = warmedServer[videoId] ?: return@synchronized false
+            if (now - at <= WARMED_TTL_MS) {
+                true
+            } else {
+                warmedServer.remove(videoId)
+                false
+            }
+        }
+    }
+
+    fun markWarmed(videoId: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(warmedServer) { warmedServer[videoId] = now }
     }
 
     /**
@@ -212,10 +269,13 @@ object DirectSourceGate {
     /** Maximum time active playback waits for an addon lookup (matches AddonClient callTimeout). */
     const val PLAYBACK_WAIT_TIMEOUT_MS = 45_000L
 
+    /** Extended wait used only when optional Strict Addon Mode is enabled. */
+    const val STRICT_PLAYBACK_WAIT_TIMEOUT_MS = 90_000L
+
     private fun startOrJoinLookup(videoId: String, target: TrackMatcher.Target): Lookup {
         val fresh = Lookup(
             work = scope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-                SourceResolver.directStream(target, lengthOf = { youTubeLength(videoId) })
+                SourceResolver.directStream(target, lengthOf = { youTubeLength(videoId) }, videoId = videoId)
             },
             startedAtMs = android.os.SystemClock.elapsedRealtime(),
         )
@@ -238,14 +298,16 @@ object DirectSourceGate {
 
     /**
      * Patient lookup for active playback: joins any in-flight prefetch lookup
-     * without restarting it and waits up to [PLAYBACK_WAIT_TIMEOUT_MS] so
-     * playback only falls back to YouTube when addons genuinely miss or fail.
+     * without restarting it and waits up to [PLAYBACK_WAIT_TIMEOUT_MS] (or
+     * [STRICT_PLAYBACK_WAIT_TIMEOUT_MS] under Strict Addon Mode) so playback
+     * only falls back to YouTube when addons genuinely miss or fail.
      * Cancels immediately if the caller's loader thread is interrupted on skip.
      */
     suspend fun lookupForPlayback(videoId: String, target: TrackMatcher.Target): SourceStream? {
         val lookup = startOrJoinLookup(videoId, target)
         val waited = android.os.SystemClock.elapsedRealtime() - lookup.startedAtMs
-        val remaining = (PLAYBACK_WAIT_TIMEOUT_MS - waited).coerceAtLeast(LOOKUP_TIMEOUT_MS)
+        val budget = if (AppSettings.strictAddonMode.value) STRICT_PLAYBACK_WAIT_TIMEOUT_MS else PLAYBACK_WAIT_TIMEOUT_MS
+        val remaining = (budget - waited).coerceAtLeast(LOOKUP_TIMEOUT_MS)
         return withTimeoutOrNull(remaining) { lookup.work.await() }
     }
 

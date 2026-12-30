@@ -247,7 +247,7 @@ data class LyricLine(
         val riseMs = (word.endMs - word.startMs).toFloat().coerceIn(RISE_MIN_MS, RISE_UP_MAX_MS)
         val rising = ((positionMs - word.startMs) / riseMs).coerceIn(0f, 1f)
         val falling = (1f - (positionMs - word.endMs) / RISE_MS).coerceIn(0f, 1f)
-        return liftHeight(word) * minOf(riseEase(rising), smooth(falling))
+        return liftHeight(word) * minOf(smooth(rising), smooth(falling))
     }
 
     /**
@@ -534,9 +534,6 @@ private const val LIFT_FLOOR = 0.25f
 
 /** Ease in and out of the ends, so the lift has no corners on it. */
 private fun smooth(fraction: Float) = fraction * fraction * (3f - 2f * fraction)
-
-/** Quadratic ease-out so words rise buoyantly as the sweep hits them. */
-private fun riseEase(fraction: Float) = 1f - (1f - fraction) * (1f - fraction)
 
 /**
  * Whether this word is held long enough, and is short enough, to be animated a

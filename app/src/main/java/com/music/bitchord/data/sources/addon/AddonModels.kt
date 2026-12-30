@@ -80,6 +80,9 @@ data class AddonManifest(
      * later. Read through [requiresBitChordAuth].
      */
     @SerialName("bitchordAuth") val bitchordAuth: JsonElement? = null,
+    /** Optional Widevine license server URL declared by the addon manifest. */
+    @SerialName("drmLicenseUrl") val drmLicenseUrl: String? = null,
+    @SerialName("licenseUrl") val licenseUrl: String? = null,
 ) {
     val requiresBitChordAuth: Boolean get() = bitchordAuth.asFlag() ?: false
 
@@ -316,7 +319,16 @@ data class AddonStream(
      * track that silently plays from YouTube instead.
      */
     @SerialName("error") val error: String? = null,
+    /** Optional DRM fields for streams that require Widevine playback. */
+    @SerialName("licenseUrl") val licenseUrl: String? = null,
+    @SerialName("drmLicenseUrl") val drmLicenseUrl: String? = null,
+    @SerialName("drmScheme") val drmScheme: String? = null,
+    @SerialName("drmHeaders") val drmHeaders: Map<String, String> = emptyMap(),
 ) {
+    /** Non-blank DRM license URL from the stream response, if declared. */
+    val resolvedLicenseUrl: String?
+        get() = drmLicenseUrl?.ifBlank { null } ?: licenseUrl?.ifBlank { null }
+
     /** Whichever codec field the addon filled in, lowercased. */
     val statedCodec: String?
         get() = (codec?.ifBlank { null } ?: fileCodec?.ifBlank { null })?.lowercase()

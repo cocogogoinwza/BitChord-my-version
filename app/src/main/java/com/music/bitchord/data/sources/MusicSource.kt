@@ -52,7 +52,15 @@ data class SourceStream(
      * reproduces the stream already playing.
      */
     val sourceConfigId: String? = null,
-)
+    /** Optional DRM configuration carried from the addon stream metadata. */
+    val drmLicenseUrl: String? = null,
+    val drmScheme: String? = null,
+    val drmHeaders: Map<String, String> = emptyMap(),
+) {
+    /** True only when the stream explicitly declares Widevine DRM or a license URL. */
+    val requiresWidevine: Boolean
+        get() = drmScheme?.contains("widevine", ignoreCase = true) == true || !drmLicenseUrl.isNullOrBlank()
+}
 
 /**
  * How much of the stream the caller is willing to pay for.

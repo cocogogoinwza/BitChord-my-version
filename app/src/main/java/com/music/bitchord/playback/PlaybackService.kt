@@ -40,6 +40,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -1605,7 +1606,22 @@ class PlaybackService : MediaLibraryService() {
             syncKaraoke()
             // Whether or not it is playing: a held video buffers until this answers.
             convertVideosAround(exoPlayer)
-            if (exoPlayer.isPlaying) prefetchAround(exoPlayer)
+            val isPlaylistEdit = reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED
+            if (isPlaylistEdit && DirectSourceGate.isActive()) {
+                val audible = audibleIds(exoPlayer)
+                if (DirectSourceGate.onPlaying(audible)) {
+                    val (next1, next2) = directWindowItems(exoPlayer)
+                    val keepIds = audible + listOfNotNull(
+                        next1?.takeUnless(MusicOnlyPlayback::wants)?.mediaId,
+                        next2?.takeUnless(MusicOnlyPlayback::wants)?.mediaId,
+                    )
+                    AudioCache.cancelDirect()
+                    DirectSourceGate.cancelOutside(keepIds)
+                }
+                scheduleDirectWindowOnReorder()
+            } else if (exoPlayer.isPlaying) {
+                prefetchAround(exoPlayer)
+            }
             // A queue edit can change what follows gaplessly, and the loudness
             // stage switches to that track on its own at the boundary.
             activeLoudness().nextMediaId = nextMediaIdOf(exoPlayer)
@@ -1972,6 +1988,7 @@ class PlaybackService : MediaLibraryService() {
             // Answer it before StreamChoice, the module race and a pending
             // upgrade can put another source back under the listener.
             if (dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") {
+                TrackLog.d("BitChord", "fallback->YouTube videoId=$videoId reason=pinned", about = videoId)
                 QualityUpgrade.forget(videoId)
                 StreamChoice.forget(videoId)
                 NerdStats.clearDeclared(videoId)
@@ -2117,6 +2134,7 @@ class PlaybackService : MediaLibraryService() {
             // something actually outranks YouTube; otherwise this is the
             // plain resolve every build before this one made.
             if (!SourceResolver.canSubstituteForYouTube()) {
+                TrackLog.d("BitChord", "fallback->YouTube videoId=$videoId reason=noSubstitute", about = videoId)
                 val streamUrl = try {
                     runBlocking(about) {
                         withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
@@ -2153,6 +2171,7 @@ class PlaybackService : MediaLibraryService() {
             // under the music. Direct Source Stream has settled this before the
             // cache was read — see [AudioCache.playbackFactory].
             if (AudioCache.heldByYouTube(dataSpec.key ?: AudioCache.cacheKeyOf(dataSpec.uri))) {
+                TrackLog.d("BitChord", "fallback->YouTube videoId=$videoId reason=heldByYouTube", about = videoId)
                 val streamUrl = try {
                     runBlocking(about) {
                         withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
@@ -2211,7 +2230,12 @@ class PlaybackService : MediaLibraryService() {
                 is Resolved.YouTube -> {
                     NerdStats.recordSource(videoId, "YouTube")
                     val headers = StreamResolver.mediaHeadersFor(won.url)
-                    StreamChoice.remember(videoId, SourceStream(won.url, headers = headers), substituted = false)
+                    StreamChoice.remember(
+                        videoId,
+                        SourceStream(won.url, headers = headers),
+                        substituted = false,
+                        ttlMs = if (won.transient) StreamChoice.TRANSIENT_TTL_MS else StreamChoice.TTL_MS,
+                    )
                     dataSpec.buildUpon()
                         .setUri(Uri.parse(won.url))
                         .setHttpRequestHeaders(headers)
@@ -2321,29 +2345,41 @@ class PlaybackService : MediaLibraryService() {
         )
             .setLoadErrorHandlingPolicy(PermanentAwareLoadErrorPolicy())
         .setDrmSessionManagerProvider { mediaItem ->
-            val uriStr = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+            val uri = mediaItem.localConfiguration?.uri
+            val uriStr = uri?.toString().orEmpty()
             val drmConfig = mediaItem.localConfiguration?.drmConfiguration
-                val mimeType = mediaItem.localConfiguration?.mimeType.orEmpty()
-                android.util.Log.d("AppleDRM", "provider called uri=$uriStr mime=$mimeType id=${mediaItem.mediaId} drm=${drmConfig?.scheme}")
+            val mimeType = mediaItem.localConfiguration?.mimeType.orEmpty()
+            val resolvedLicenseUrl = drmConfig?.licenseUri?.toString()?.takeIf { it.isNotBlank() }
+                ?: StreamChoice.of(mediaItem.mediaId)?.drmLicenseUrl?.takeIf { it.isNotBlank() }
+                ?: uri?.let { QualityUpgrade.forcedStream(it)?.drmLicenseUrl }?.takeIf { it.isNotBlank() }
+                .orEmpty()
+            android.util.Log.d(
+                "AppleDRM",
+                "provider called uri=$uriStr mime=$mimeType id=${mediaItem.mediaId} drm=${drmConfig?.scheme} hasLicense=${resolvedLicenseUrl.isNotBlank()}",
+            )
             val isApple = uriStr.contains("itunes.apple.com") ||
                 uriStr.contains("mzaf_") ||
-                    mimeType == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
-                    uriStr.contains("manifest_reopen=hls") ||
-                    StreamContainer.manifestServing(mediaItem.mediaId) == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
+                mimeType == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
+                uriStr.contains("manifest_reopen=hls") ||
+                StreamContainer.manifestServing(mediaItem.mediaId) == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
                 drmConfig?.scheme == AppleMusicDrmCallback.WIDEVINE_UUID
-            if (!isApple) {
+            val headers = drmConfig?.licenseRequestHeaders.orEmpty()
+            val devToken = headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+            val userToken = headers["Media-User-Token"]?.trim().orEmpty()
+            val adamId = headers["X-Apple-Adam-Id"]?.trim().orEmpty()
+            val keyUri = headers["X-Apple-Key-Uri"]?.trim().orEmpty()
+            val hasWidevineSignal = resolvedLicenseUrl.isNotBlank() ||
+                devToken.isNotBlank() ||
+                drmConfig?.scheme == AppleMusicDrmCallback.WIDEVINE_UUID
+            if (!isApple || !hasWidevineSignal) {
                 DrmSessionManager.DRM_UNSUPPORTED
             } else {
-                val headers = drmConfig?.licenseRequestHeaders.orEmpty()
-                val devToken = headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
-                val userToken = headers["Media-User-Token"]?.trim().orEmpty()
-                val adamId = headers["X-Apple-Adam-Id"]?.trim().orEmpty()
-                val keyUri = headers["X-Apple-Key-Uri"]?.trim().orEmpty()
                 val callback = AppleMusicDrmCallback(
                     devToken = devToken,
                     userToken = userToken,
                     adamId = adamId,
                     keyUri = keyUri,
+                    licenseUrl = resolvedLicenseUrl,
                 )
                 val drmProvider = androidx.media3.exoplayer.drm.ExoMediaDrm.Provider { uuid ->
                     val drm = FrameworkMediaDrm.newInstance(uuid)
@@ -5572,6 +5608,23 @@ class PlaybackService : MediaLibraryService() {
             error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
             AudioCache.isOffline()
 
+    private fun isTransientPlaybackError(error: PlaybackException): Boolean {
+        if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            AudioCache.isOffline()
+        ) {
+            return true
+        }
+        var cause: Throwable? = error.cause
+        while (cause != null) {
+            if (cause is HttpDataSource.InvalidResponseCodeException) {
+                return cause.responseCode == 429 || cause.responseCode in 500..599
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
     /**
      * Puts a track that died mid-read back on its feet.
      *
@@ -5640,7 +5693,20 @@ class PlaybackService : MediaLibraryService() {
         // again. Rebuild it as an explicit YouTube request instead. This also
         // clears a DASH/HLS MIME left on an upgraded item, which otherwise makes
         // Media3 parse YouTube's WebM bytes as a manifest forever.
-        if (fallbackFailedAlternativeToYouTube(item, uri, position, error)) return
+        val transientFault = isTransientPlaybackError(error)
+        val retryAddonUnderStrict = AppSettings.strictAddonMode.value &&
+            DirectSourceGate.isActive() &&
+            transientFault &&
+            attempts == 1
+        if (retryAddonUnderStrict) {
+            TrackLog.d(
+                "BitChord",
+                "strict addon retry for $mediaId after transient error (${error.errorCodeName})",
+                about = mediaId,
+            )
+        } else if (fallbackFailedAlternativeToYouTube(item, uri, position, error)) {
+            return
+        }
         // Giving up on the *retry*, not on everything below it.
         //
         // A track that has exhausted its attempts is not finished with.
@@ -5705,8 +5771,8 @@ class PlaybackService : MediaLibraryService() {
         // tap of the play button.
         val diedOnModuleStream = uri?.let(QualityUpgrade::cacheTag)
             ?.let { it == "hifi" || it.startsWith("hifi-") } == true
-        if (diedOnModuleStream) {
-            QualityUpgrade.refuseUpgrades(mediaId)
+        if (diedOnModuleStream && !retryAddonUnderStrict) {
+            QualityUpgrade.refuseUpgrades(mediaId, transient = transientFault)
         }
         // Whatever failed took its claimed format with it. The stream that
         // recovers is a different one and has not promised anything yet, so
@@ -5723,20 +5789,22 @@ class PlaybackService : MediaLibraryService() {
         // The same reasoning as [QualityUpgrade.refuseUpgrades] above, for the
         // substitution that happens *before* the first note rather than after.
         // Read before the forget below, which is what clears the evidence.
-        uri?.getQueryParameter("v")
-            ?.takeIf { diedOnModuleStream || StreamChoice.isSubstitute(it) }
-            ?.let { videoId ->
-                StreamChoice.refuseSubstitutes(videoId)
-                TrackLog.w(
-                    "BitChord",
-                    "$videoId broke on a substituted stream; YouTube serves it for now",
-                    about = mediaId,
-                )
-                // And no swapping back to it mid-song either: the second look asks
-                // the same catalogues the same question and would cut the audio that
-                // just recovered to land on the same refusal.
-                QualityUpgrade.refuseUpgrades(videoId)
-            }
+        if (!retryAddonUnderStrict) {
+            uri?.getQueryParameter("v")
+                ?.takeIf { diedOnModuleStream || StreamChoice.isSubstitute(it) }
+                ?.let { videoId ->
+                    StreamChoice.refuseSubstitutes(videoId, transient = transientFault)
+                    TrackLog.w(
+                        "BitChord",
+                        "$videoId broke on a substituted stream; YouTube serves it for now (transient=$transientFault)",
+                        about = mediaId,
+                    )
+                    // And no swapping back to it mid-song either: the second look asks
+                    // the same catalogues the same question and would cut the audio that
+                    // just recovered to land on the same refusal.
+                    QualityUpgrade.refuseUpgrades(videoId, transient = transientFault)
+                }
+        }
         uri?.getQueryParameter("v")?.let(StreamChoice::forget)
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
@@ -5797,12 +5865,15 @@ class PlaybackService : MediaLibraryService() {
         val videoId = playbackUri.getQueryParameter("v")
         val substituted = videoId?.let(StreamChoice::isSubstitute) == true
         if (!PlaybackFallback.isAlternative(playbackUri.toString(), substituted)) return false
+        val transient = isTransientPlaybackError(error)
         return replaceWithYouTube(
             item = item,
             playbackUri = playbackUri,
             position = position,
             keepComplete = isNetworkFault(error),
             why = "failed on a higher-quality source",
+            transient = transient,
+            reasonTag = if (transient) "httpError" else "playbackError",
         )
     }
 
@@ -5821,22 +5892,24 @@ class PlaybackService : MediaLibraryService() {
         position: Long,
         keepComplete: Boolean,
         why: String,
+        transient: Boolean = false,
+        reasonTag: String = "playbackError",
     ): Boolean {
         val videoId = playbackUri.getQueryParameter("v")
         val fallback = item.toYouTubeFallbackMediaItem() ?: return false
         val mediaId = item.mediaId
 
         QualityUpgrade.forget(mediaId)
-        QualityUpgrade.refuseUpgrades(mediaId)
+        QualityUpgrade.refuseUpgrades(mediaId, transient = transient)
         videoId?.let {
-            StreamChoice.refuseSubstitutes(it)
+            StreamChoice.refuseSubstitutes(it, transient = transient)
             StreamChoice.forget(it)
         }
         NerdStats.clearDeclared(mediaId)
         recoveries.remove(mediaId)
         TrackLog.w(
             "BitChord",
-            "$mediaId $why; falling back to YouTube audio",
+            "fallback->YouTube videoId=${videoId ?: mediaId} reason=$reasonTag transient=$transient ($why)",
             about = mediaId,
         )
 
@@ -6808,15 +6881,15 @@ class PlaybackService : MediaLibraryService() {
                             .setUri(upgradedUri)
                             .setMimeType(manifestMime)
                         .apply {
-                            if (manifestMime != null) {
-                                setDrmConfiguration(
-                                    androidx.media3.common.MediaItem.DrmConfiguration.Builder(
-                                        androidx.media3.common.C.WIDEVINE_UUID
-                                    )
-                                        .setLicenseUri("https://coco-am-proxy.onrender.com/my-secret-1234/license")
-                                        .setForceDefaultLicenseUri(true)
-                                        .build()
+                            if (stream.requiresWidevine && !stream.drmLicenseUrl.isNullOrBlank()) {
+                                val drmBuilder = androidx.media3.common.MediaItem.DrmConfiguration.Builder(
+                                    androidx.media3.common.C.WIDEVINE_UUID,
                                 )
+                                    .setLicenseUri(stream.drmLicenseUrl)
+                                if (stream.drmHeaders.isNotEmpty()) {
+                                    drmBuilder.setLicenseRequestHeaders(stream.drmHeaders)
+                                }
+                                setDrmConfiguration(drmBuilder.build())
                             }
                         }
                             .build(),
@@ -6845,18 +6918,23 @@ class PlaybackService : MediaLibraryService() {
                 }
                 @Suppress("UNREACHABLE_CODE") null
             }
-            if (result == null && !rejected) withContext(Dispatchers.Main) {
-                TrackLog.w(
-                    "BitChord",
-                    "upgrade timeout for $mediaId: source=${manifestMime ?: "progressive"} " +
-                        "waitingFor=$waitingFor state=${candidate.playbackState} loading=${candidate.isLoading} " +
-                        "durationMs=${candidate.duration} bufferedToMs=${candidate.bufferedPosition} " +
-                        "wantedThroughMs=${(player?.currentPosition ?: 0L) + UPGRADE_PREBUFFER_MS} " +
-                        "sampleMime=${candidate.audioFormat?.sampleMimeType} " +
-                        "bytes=${meter.bytes.get()} minBytes=$MIN_PROVEN_LOAD_BYTES " +
-                        "error=${candidate.playerError?.errorCodeName ?: "none"}",
-                    about = mediaId,
-                )
+            if (result == null) withContext(Dispatchers.Main) {
+                if (!rejected) {
+                    TrackLog.w(
+                        "BitChord",
+                        "upgrade timeout for $mediaId: source=${manifestMime ?: "progressive"} " +
+                            "waitingFor=$waitingFor state=${candidate.playbackState} loading=${candidate.isLoading} " +
+                            "durationMs=${candidate.duration} bufferedToMs=${candidate.bufferedPosition} " +
+                            "wantedThroughMs=${(player?.currentPosition ?: 0L) + UPGRADE_PREBUFFER_MS} " +
+                            "sampleMime=${candidate.audioFormat?.sampleMimeType} " +
+                            "bytes=${meter.bytes.get()} minBytes=$MIN_PROVEN_LOAD_BYTES " +
+                            "error=${candidate.playerError?.errorCodeName ?: "none"}",
+                        about = mediaId,
+                    )
+                    QualityUpgrade.markTransientFailure(mediaId)
+                } else if (candidate.playerError?.let(::isTransientPlaybackError) == true) {
+                    QualityUpgrade.markTransientFailure(mediaId)
+                }
             }
             result
         } catch (cancelled: CancellationException) {
@@ -7137,7 +7215,7 @@ class PlaybackService : MediaLibraryService() {
     /** What [resolveWithModulePriority] settled on. */
     private sealed interface Resolved {
         data class Module(val stream: SourceStream) : Resolved
-        data class YouTube(val url: String) : Resolved
+        data class YouTube(val url: String, val transient: Boolean = false) : Resolved
     }
 
     /**
@@ -7194,7 +7272,8 @@ class PlaybackService : MediaLibraryService() {
         // handing over the search that just cost three attempts would only
         // schedule a fourth.
         if (StreamChoice.substitutesRefused(videoId)) {
-            return Resolved.YouTube(StreamResolver.resolve(videoId))
+            TrackLog.d("BitChord", "fallback->YouTube videoId=$videoId reason=refused", about = videoId)
+            return Resolved.YouTube(StreamResolver.resolve(videoId), transient = true)
         }
         if (DirectSourceGate.isActive()) return resolveDirect(videoId, target)
         NerdStats.onLosslessRaceStart(videoId)
@@ -7336,22 +7415,58 @@ class PlaybackService : MediaLibraryService() {
      * making the first media request.
      */
     private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
-        val direct = runCatching { DirectSourceGate.lookupForPlayback(videoId, target) }
+        var direct = runCatching { DirectSourceGate.lookupForPlayback(videoId, target) }
             .onFailure {
                 if (it is CancellationException) throw it
                 TrackLog.d("BitChord", "direct lookup failed for '${target.title}': ${it.message}", about = videoId)
             }
             .getOrNull()
+        if (direct == null && AppSettings.strictAddonMode.value) {
+            val inFlight = DirectSourceGate.stillLooking(videoId)
+            if (inFlight != null) {
+                TrackLog.d(
+                    "BitChord",
+                    "strict addon mode waiting for in-flight lookup of '${target.title}'",
+                    about = videoId,
+                )
+                direct = runCatching { inFlight.await() }
+                    .onFailure {
+                        if (it is CancellationException) throw it
+                        TrackLog.d("BitChord", "strict in-flight wait failed for '${target.title}': ${it.message}", about = videoId)
+                    }
+                    .getOrNull()
+            }
+            if (direct == null && SourceResolver.wasLastLookupTransient(videoId)) {
+                TrackLog.d(
+                    "BitChord",
+                    "strict addon retry for $videoId after transient ${SourceResolver.lastMissReason(videoId)}",
+                    about = videoId,
+                )
+                delay(1_500L)
+                direct = runCatching { DirectSourceGate.lookupForPlayback(videoId, target) }
+                    .onFailure {
+                        if (it is CancellationException) throw it
+                        TrackLog.d("BitChord", "strict retry failed for '${target.title}': ${it.message}", about = videoId)
+                    }
+                    .getOrNull()
+            }
+        }
         if (direct != null) return Resolved.Module(direct)
         val running = DirectSourceGate.stillLooking(videoId)
+        val transient = running != null || SourceResolver.wasLastLookupTransient(videoId)
+        val reason = when {
+            running != null -> "timeout"
+            target.isVideo -> "isVideo"
+            else -> SourceResolver.lastMissReason(videoId) ?: "addonMiss"
+        }
         TrackLog.d(
             "BitChord",
-            if (running != null) {
-                "no addon answered for '${target.title}' within " +
-                    "${DirectSourceGate.PLAYBACK_WAIT_TIMEOUT_MS / 1000}s; starting it on YouTube and still looking"
-            } else {
-                "no addon served '${target.title}' directly; playing it from YouTube"
-            },
+            "fallback->YouTube videoId=$videoId reason=$reason transient=$transient " +
+                if (running != null) {
+                    "(no addon answered within ${DirectSourceGate.PLAYBACK_WAIT_TIMEOUT_MS / 1000}s; still looking)"
+                } else {
+                    "(no addon served '${target.title}' directly)"
+                },
             about = videoId,
         )
         val url = try {
@@ -7363,7 +7478,7 @@ class PlaybackService : MediaLibraryService() {
             return Resolved.Module(running?.await() ?: throw e)
         }
         DirectSourceGate.startedOnYouTube(videoId, target)
-        return Resolved.YouTube(url)
+        return Resolved.YouTube(url, transient = transient)
     }
 
     /**
@@ -8381,11 +8496,71 @@ class PlaybackService : MediaLibraryService() {
             position = 0L,
             keepComplete = false,
             why = "is the wrong length on the copy it started on",
+            transient = false,
+            reasonTag = "wrongLength",
         )
     }
 
     /** When the listener last seeked, so [driveDirectWindow] can tell a scrub from playback. */
     private var lastSeekAt = 0L
+
+    /** Debounces rapid queue drag-reorders before refreshing the 2-track Direct Source window. */
+    private var directReorderDebounceJob: Job? = null
+
+    private fun audibleIds(exoPlayer: ExoPlayer): Set<String> = buildSet {
+        exoPlayer.currentMediaItem?.mediaId?.let(::add)
+        if (crossfade?.isTransitioning() == true) spare?.currentMediaItem?.mediaId?.let(::add)
+    }
+
+    private fun directWindowItems(exoPlayer: ExoPlayer): Pair<MediaItem?, MediaItem?> {
+        val currentIndex = exoPlayer.currentMediaItemIndex
+        val next1Index = exoPlayer.nextMediaItemIndex
+        if (next1Index == C.INDEX_UNSET) return null to null
+        val next1 = exoPlayer.getMediaItemAt(next1Index)
+        val next2Index = exoPlayer.currentTimeline.getNextWindowIndex(
+            next1Index,
+            exoPlayer.repeatMode,
+            exoPlayer.shuffleModeEnabled,
+        )
+        val next2 = if (next2Index != C.INDEX_UNSET && next2Index != currentIndex && next2Index != next1Index) {
+            exoPlayer.getMediaItemAt(next2Index)
+        } else {
+            null
+        }
+        return next1 to next2
+    }
+
+    private fun scheduleDirectWindowOnReorder() {
+        directReorderDebounceJob?.cancel()
+        directReorderDebounceJob = scope.launch(Dispatchers.Main) {
+            delay(DIRECT_REORDER_DEBOUNCE_MS)
+            val exoPlayer = player ?: return@launch
+            if (!DirectSourceGate.isActive()) return@launch
+            val audible = audibleIds(exoPlayer)
+            val (next1, next2) = directWindowItems(exoPlayer)
+            val next1Id = next1?.takeUnless(MusicOnlyPlayback::wants)?.mediaId
+            val next2Id = next2?.takeUnless(MusicOnlyPlayback::wants)?.mediaId
+            val (oldNext1, oldNext2) = DirectSourceGate.currentWindow()
+            if (next1Id == oldNext1 && next2Id == oldNext2) return@launch
+            TrackLog.d(
+                "BitChord",
+                "direct window reorder trigger: #2=${next1Id ?: "-"} #3=${next2Id ?: "-"} " +
+                    "(was #2=${oldNext1 ?: "-"} #3=${oldNext2 ?: "-"})",
+            )
+            val keepIds = audible + listOfNotNull(next1Id, next2Id)
+            val cancelled = DirectSourceGate.cancelOutside(keepIds)
+            if (cancelled.isNotEmpty()) {
+                TrackLog.d(
+                    "BitChord",
+                    "direct window reorder cancelled stale lookups: ${cancelled.joinToString()}",
+                )
+            }
+            AudioCache.cancelDirect()
+            if (exoPlayer.isPlaying) {
+                driveDirectWindow(forceWindow = true)
+            }
+        }
+    }
 
     /** Ticks [driveDirectWindow] for as long as the service runs. */
     private fun watchDirectWindow() {
@@ -8398,48 +8573,58 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Direct Source Stream's read-ahead, and the only one it has.
+     * Direct Source Stream's rolling 2-track read-ahead window (#2 ready, #3 warm).
      *
-     * Tells [DirectSourceGate] what is audible, then opens the next track once
-     * the playing one is within [DirectSourceGate.WINDOW_MS] of its transition.
-     * That is the crossfade or Automix start when one is planned, otherwise the
-     * end of the file. Opening it releases ExoPlayer's own preparation of the
-     * next item and starts [AudioCache.prefetchDirect].
-     *
-     * Only while playing, and only once the playhead has run on its own for
-     * [SEEK_SETTLE_MS] since the last seek, so scrubbing toward the end of a
-     * track or skipping through a queue never fetches anything ahead.
+     * Tells [DirectSourceGate] what is audible, cancels stale lookups outside
+     * `[playing, #2, #3]`, and opens the window once the playing track is past
+     * [SEEK_SETTLE_MS] and either halfway through or within [DirectSourceGate.WINDOW_MS]
+     * of its transition.
      */
-    private fun driveDirectWindow() {
+    private fun driveDirectWindow(forceWindow: Boolean = false) {
         val exoPlayer = player ?: return
         checkSubstituteLength(exoPlayer)
-        val audible = buildSet {
-            exoPlayer.currentMediaItem?.mediaId?.let(::add)
-            if (crossfade?.isTransitioning() == true) spare?.currentMediaItem?.mediaId?.let(::add)
+        val audible = audibleIds(exoPlayer)
+        val (next1, next2) = directWindowItems(exoPlayer)
+        val next1Candidate = next1?.takeUnless(MusicOnlyPlayback::wants)
+        val next2Candidate = next2?.takeUnless(MusicOnlyPlayback::wants)
+        val keepIds = audible + listOfNotNull(next1Candidate?.mediaId, next2Candidate?.mediaId)
+        if (DirectSourceGate.onPlaying(audible)) {
+            AudioCache.cancelDirect()
+            val cancelled = DirectSourceGate.cancelOutside(keepIds)
+            if (cancelled.isNotEmpty()) {
+                TrackLog.d("BitChord", "direct window cancelled stale lookups: ${cancelled.joinToString()}")
+            }
         }
-        if (DirectSourceGate.onPlaying(audible)) AudioCache.cancelDirect()
         if (!DirectSourceGate.isActive() || !exoPlayer.isPlaying) return
-        if (SystemClock.elapsedRealtime() - lastSeekAt < SEEK_SETTLE_MS) return
+        if (!forceWindow && SystemClock.elapsedRealtime() - lastSeekAt < SEEK_SETTLE_MS) return
         val current = exoPlayer.currentMediaItem ?: return
-        val nextIndex = exoPlayer.nextMediaItemIndex
-        if (nextIndex == C.INDEX_UNSET) return
-        val next = exoPlayer.getMediaItemAt(nextIndex)
-        if (MusicOnlyPlayback.wants(next)) return
-        val duration = exoPlayer.duration
-        if (duration == C.TIME_UNSET || duration <= 0L) return
-        val boundary = crossfade?.plannedTransitionFor(current.mediaId) ?: duration
-        val speed = exoPlayer.playbackParameters.speed.coerceAtLeast(MIN_WINDOW_SPEED)
-        val remaining = ((boundary - exoPlayer.currentPosition) / speed).toLong()
-        if (remaining > DirectSourceGate.WINDOW_MS) return
-        if (!DirectSourceGate.openNext(next.mediaId)) return
+        if (next1Candidate == null && next2Candidate == null) return
+        if (!forceWindow) {
+            val duration = exoPlayer.duration
+            if (duration == C.TIME_UNSET || duration <= 0L) return
+            val boundary = crossfade?.plannedTransitionFor(current.mediaId) ?: duration
+            val speed = exoPlayer.playbackParameters.speed.coerceAtLeast(MIN_WINDOW_SPEED)
+            val remaining = ((boundary - exoPlayer.currentPosition) / speed).toLong()
+            val halfwayReached = boundary > 0L && exoPlayer.currentPosition >= boundary / 2L
+            if (remaining > DirectSourceGate.WINDOW_MS && !halfwayReached) return
+        }
+        if (!DirectSourceGate.openWindow(next1Candidate?.mediaId, next2Candidate?.mediaId)) return
+        val cancelled = DirectSourceGate.cancelOutside(keepIds)
+        if (cancelled.isNotEmpty()) {
+            TrackLog.d("BitChord", "direct window cancelled stale lookups: ${cancelled.joinToString()}")
+        }
         TrackLog.d(
             "BitChord",
-            "direct window open: ${next.mediaId} with ${remaining}ms to the transition",
-            about = next.mediaId,
+            "direct window open: #2=${next1Candidate?.mediaId ?: "-"} #3=${next2Candidate?.mediaId ?: "-"}",
+            about = next1Candidate?.mediaId ?: next2Candidate?.mediaId,
         )
-        val song = next.toSong()
-        AudioCache.noteSongs(listOf(song))
-        AudioCache.prefetchDirect(AudioCache.Upcoming(song.videoId, TrackMatcher.targetOf(song)))
+        val song1 = next1Candidate?.toSong()
+        val song2 = next2Candidate?.toSong()
+        AudioCache.noteSongs(listOfNotNull(song1, song2))
+        AudioCache.prefetchDirectWindow(
+            next1 = song1?.let { AudioCache.Upcoming(it.videoId, TrackMatcher.targetOf(it)) },
+            next2 = song2?.let { AudioCache.Upcoming(it.videoId, TrackMatcher.targetOf(it)) },
+        )
     }
 
     /** Stops both rendition selection and byte read-ahead, and makes resume retry. */
@@ -12420,6 +12605,9 @@ class PlaybackService : MediaLibraryService() {
 
         /** How often [driveDirectWindow] checks whether the next track's window has opened. */
         const val DIRECT_WINDOW_STEP_MS = 500L
+
+        /** Debounce interval before reacting to queue reorder bursts in Direct Source mode. */
+        const val DIRECT_REORDER_DEBOUNCE_MS = 600L
 
         /**
          * How long the playhead has to run on its own after a seek before the

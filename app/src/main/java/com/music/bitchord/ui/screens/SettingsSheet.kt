@@ -253,6 +253,7 @@ fun SettingsScreen(
     val sleepTimerFadeOut by AppSettings.sleepTimerFadeOut.collectAsStateWithLifecycle()
     val dolbyAtmos by AppSettings.dolbyAtmos.collectAsStateWithLifecycle()
     val directSourceStream by AppSettings.directSourceStream.collectAsStateWithLifecycle()
+    val strictAddonMode by AppSettings.strictAddonMode.collectAsStateWithLifecycle()
     // A property of the hardware, so it is read once rather than remembered
     // against a key that can never change — see [DeviceCodecs.playsDolbyAtmos],
     // which caches the codec-list walk for the life of the process.
@@ -575,6 +576,17 @@ fun SettingsScreen(
                         onCheckedChange = AppSettings::setDirectSourceStream,
                         subtitle = stringResource(R.string.direct_source_stream_in_party).takeIf { party.inParty },
                         enabled = !party.inParty,
+                    )
+                }
+                val strictAddonTitle = stringResource(R.string.strict_addon_mode)
+                val strictAddonSubtitle = stringResource(R.string.strict_addon_mode_subtitle)
+                row(strictAddonTitle, strictAddonSubtitle, "addon", "strict", "youtube", "fallback", divided = false) {
+                    SettingsSubRow(
+                        title = strictAddonTitle,
+                        checked = strictAddonMode && directSourceStream && !party.inParty,
+                        onCheckedChange = AppSettings::setStrictAddonMode,
+                        subtitle = strictAddonSubtitle,
+                        enabled = directSourceStream && !party.inParty,
                     )
                 }
                 val onWifiTitle = stringResource(R.string.on_wifi)

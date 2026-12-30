@@ -434,7 +434,7 @@ class PlayerLyricsPerfTest {
         assertEquals(5, lyricBlurStep(1.0f))
         assertEquals(10, lyricBlurStep(2.0f))
         assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(HEADER_OVERLAP_BLUR.value))
-        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(5.0f))
+        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(10.0f))
         assertEquals(1.0f, lyricBlurDpForStep(5), 0.0001f)
 
         // Cache reuses identical quantized steps and respects blurSupported=false.
@@ -507,32 +507,33 @@ class PlayerLyricsPerfTest {
     }
 
     @Test
-    fun headerOverlapMaskFadesAcross64dpAndSkipsRestingActiveRow() {
-        assertEquals(8.dp, LYRICS_HEADER_MASK_TOP_INSET)
-        assertEquals(64.dp, LYRICS_HEADER_MASK_SPAN)
+    fun headerOverlapMaskFadesAcross78dpAndSkipsRestingActiveRow() {
+        assertEquals(18.dp, LYRICS_HEADER_MASK_TOP_INSET)
+        assertEquals(78.dp, LYRICS_HEADER_MASK_SPAN)
+        assertEquals(46.dp, LYRICS_HEADER_FOCUS_TOP)
 
         val viewport = 1600f
         val topMaskStart = LYRICS_HEADER_MASK_TOP_INSET.value
         val topMaskEnd = topMaskStart + LYRICS_HEADER_MASK_SPAN.value
         val topFade = LYRICS_TOP_EDGE_FADE.value
-        val topClear = LYRICS_TOP_EDGE_CLEAR.value
+        val topClear = topMaskStart
         val bottomFade = 64f
         val glowRoom = 10f
 
-        // Resting active row at 90dp (40dp focusTop + 60dp headerOverlap - 10dp GLOW_ROOM) skips mask.
+        // Resting active row at 96dp (46dp focusTop + 60dp headerOverlap - 10dp GLOW_ROOM) skips mask.
         assertFalse(
-            isRowVisibleInTopFadeMask(90f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+            isRowVisibleInTopFadeMask(96f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
         )
-        // Rows passing behind the mini-header band engage the 64dp DstIn mask.
+        // Rows passing behind the mini-header band engage the 78dp DstIn mask.
         assertTrue(
-            isRowVisibleInTopFadeMask(29f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+            isRowVisibleInTopFadeMask(35f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
         )
         assertTrue(
-            isRowVisibleInTopFadeMask(10f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+            isRowVisibleInTopFadeMask(20f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
         )
-        // Row completely above the 8dp top inset skips saveLayer.
+        // Row completely above the 18dp top inset skips saveLayer.
         assertFalse(
-            isRowVisibleInTopFadeMask(-60f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
+            isRowVisibleInTopFadeMask(-50f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
         )
     }
 
@@ -544,7 +545,7 @@ class PlayerLyricsPerfTest {
 
         assertEquals(
             0f,
-            lyricHeaderZoneBlurDp(90f, rowHeight, end, start, blurEnabled = true, picking = false),
+            lyricHeaderZoneBlurDp(100f, rowHeight, end, start, blurEnabled = true, picking = false),
             0.0001f,
         )
         assertEquals(
@@ -564,7 +565,7 @@ class PlayerLyricsPerfTest {
         )
 
         var previous = 0f
-        for (y in 72 downTo 8 step 4) {
+        for (y in 96 downTo 18 step 4) {
             val blur = lyricHeaderZoneBlurDp(y.toFloat(), rowHeight, end, start, blurEnabled = true, picking = false)
             assertTrue("Expected non-decreasing header blur at y=$y: $blur < $previous", blur + 0.0001f >= previous)
             previous = blur
@@ -574,6 +575,21 @@ class PlayerLyricsPerfTest {
             lyricHeaderZoneBlurDp(-40f, rowHeight, end, start, blurEnabled = true, picking = false),
             0.0001f,
         )
+    }
+
+    @Test
+    fun inactiveLineBlurGraduatesWithDistanceAndClearsWhenActiveOrBrowsing() {
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(0, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = true, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = false, browsing = true, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = false, browsing = false, blurEnabled = false), 0.0001f)
+        val u1 = lyricInactiveLineTargetBlurDp(1, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
+        val u3 = lyricInactiveLineTargetBlurDp(3, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
+        val u6 = lyricInactiveLineTargetBlurDp(6, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
+        assertTrue("Expected upcoming blur to graduate: $u1 < $u3 < $u6", u1 > 0f && u1 < u3 && u3 < u6)
+        val p1 = lyricInactiveLineTargetBlurDp(-1, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
+        val p4 = lyricInactiveLineTargetBlurDp(-4, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
+        assertTrue("Expected past blur to graduate: $p1 < $p4", p1 > 0f && p1 < p4)
     }
 
     @Test

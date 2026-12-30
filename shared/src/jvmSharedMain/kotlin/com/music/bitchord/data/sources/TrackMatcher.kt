@@ -346,9 +346,14 @@ object TrackMatcher {
      * reason to ask is that the check is the last thing standing between a
      * listener and the wrong recording.
      */
-    fun withinSeconds(candidate: Song, target: Target, seconds: Int): Boolean {
+    fun withinSeconds(
+        candidate: Song,
+        target: Target,
+        seconds: Int,
+        allowMissingCandidateDuration: Boolean = false,
+    ): Boolean {
         val wanted = target.durationSec ?: return false
-        val got = secondsOf(candidate.durationText) ?: return false
+        val got = secondsOf(candidate.durationText) ?: return allowMissingCandidateDuration
         return abs(wanted - got) <= seconds
     }
 

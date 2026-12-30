@@ -439,6 +439,12 @@ object AppSettings {
     val directSourceStream = MutableStateFlow(false)
 
     /**
+     * Optional mode that waits longer and retries transient addon failures before
+     * falling back to YouTube. Off by default; YouTube remains enabled in SourceRegistry.
+     */
+    val strictAddonMode = MutableStateFlow(false)
+
+    /**
      * The listener's word that their YouTube account has Premium, and that
      * YouTube playback should take the signed-in route that reaches Premium's
      * ~256kbps Opus (itag 774) instead of the anonymous 251 — the route
@@ -1286,6 +1292,7 @@ object AppSettings {
         loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
         dolbyAtmos.value = prefs.getBoolean(KEY_DOLBY_ATMOS, true)
         directSourceStream.value = prefs.getBoolean(KEY_DIRECT_SOURCE_STREAM, false)
+        strictAddonMode.value = prefs.getBoolean(KEY_STRICT_ADDON_MODE, false)
         youtubePremiumAudio.value = prefs.getBoolean(KEY_YOUTUBE_PREMIUM_AUDIO, false)
         spatialAudio.value = prefs.getBoolean(KEY_SPATIAL_AUDIO, false)
         equalizerEnabled.value = prefs.getBoolean(KEY_EQ_ENABLED, false)
@@ -1708,6 +1715,11 @@ object AppSettings {
     fun setDirectSourceStream(value: Boolean) {
         directSourceStream.value = value
         prefs.edit().putBoolean(KEY_DIRECT_SOURCE_STREAM, value).apply()
+    }
+
+    fun setStrictAddonMode(value: Boolean) {
+        strictAddonMode.value = value
+        prefs.edit().putBoolean(KEY_STRICT_ADDON_MODE, value).apply()
     }
 
     fun setYoutubePremiumAudio(value: Boolean) {
@@ -2864,6 +2876,7 @@ object AppSettings {
     private const val KEY_LOUDNESS_OFF_ON_SPEAKER = "loudness_off_on_speaker"
     private const val KEY_DOLBY_ATMOS = "dolby_atmos"
     private const val KEY_DIRECT_SOURCE_STREAM = "direct_source_stream"
+    private const val KEY_STRICT_ADDON_MODE = "strict_addon_mode"
     private const val KEY_YOUTUBE_PREMIUM_AUDIO = "youtube_premium_audio"
     private const val KEY_SPATIAL_AUDIO = "spatial_audio"
     private const val KEY_EQ_ENABLED = "equalizer_enabled"

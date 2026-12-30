@@ -666,14 +666,16 @@ class WordSyncTest {
     }
 
     @Test
-    fun `word lift rises buoyantly at word onset and settles cleanly`() {
+    fun `word lift rises smoothly at word onset and settles cleanly`() {
         val line = LyricLine(
             timeMs = 1_000,
             text = "glow",
             words = listOf(LyricWord(1_000, 2_000, "glow")),
         )
+        val onset = line.wordLift(0, 1_050)
         val early = line.wordLift(0, 1_200)
-        assertTrue("expected buoyant early lift > 0.7, got $early", early > 0.7f)
+        assertTrue("expected gentle smoothstep onset < 0.1, got $onset", onset < 0.1f)
+        assertTrue("expected smoothstep early lift in 0.40..0.55, got $early", early in 0.40f..0.55f)
         assertEquals(line.wordFall(0, 2_200), line.wordLift(0, 2_200), 0.001f)
         assertEquals(0f, line.wordLift(0, 2_700), 0.001f)
     }

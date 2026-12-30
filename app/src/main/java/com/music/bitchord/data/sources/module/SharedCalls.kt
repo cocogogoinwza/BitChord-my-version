@@ -59,6 +59,8 @@ internal class SharedCalls<T>(
     /** Where a reuse is reported, so a log still shows one line per question asked. */
     private val log: (String) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
+    /** Optional per-value TTL (e.g. shorter TTL or 0 for empty search responses). */
+    private val ttlFor: (T) -> Long = { ttlMs },
 ) {
 
     /**
@@ -68,7 +70,11 @@ internal class SharedCalls<T>(
      * lets a caller arriving mid-flight wait on it instead of starting a
      * second copy.
      */
-    private class Pending<T>(val work: Deferred<Result<T>>, val startedAtMs: Long)
+    private class Pending<T>(
+        val work: Deferred<Result<T>>,
+        val startedAtMs: Long,
+        @Volatile var expiresAtMs: Long,
+    )
 
     private val entries = ConcurrentHashMap<String, Pending<T>>()
 
@@ -82,12 +88,13 @@ internal class SharedCalls<T>(
 
     suspend fun get(key: String, describe: () -> String, produce: suspend () -> Result<T>): Result<T> {
         val entry = lock.withLock {
-            val live = entries[key]?.takeIf { it.work.isActive || now() - it.startedAtMs < ttlMs }
+            val live = entries[key]?.takeIf { it.work.isActive || now() < it.expiresAtMs }
             if (live != null) {
                 log(describe() + if (live.work.isActive) " — ALREADY RUNNING" else " — CACHE HIT")
                 live
             } else {
                 if (entries.size >= MAX_ENTRIES) prune()
+                val startAt = now()
                 lateinit var pending: Pending<T>
                 pending = Pending(
                     scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -96,10 +103,20 @@ internal class SharedCalls<T>(
                         } catch (error: Throwable) {
                             Result.failure(error)
                         }
-                        if (result.isFailure) entries.remove(key, pending)
+                        if (result.isFailure) {
+                            entries.remove(key, pending)
+                        } else {
+                            val effectiveTtl = ttlFor(result.getOrThrow())
+                            if (effectiveTtl <= 0L) {
+                                entries.remove(key, pending)
+                            } else {
+                                pending.expiresAtMs = now() + effectiveTtl
+                            }
+                        }
                         result
                     },
-                    now(),
+                    startedAtMs = startAt,
+                    expiresAtMs = startAt + ttlMs,
                 )
                 entries[key] = pending
                 pending.work.start()
@@ -144,7 +161,7 @@ internal class SharedCalls<T>(
         // dropping it here would not cancel it, only hide it from the next
         // caller — who would then start a second copy of work already in
         // flight, which is the one thing this class exists to prevent.
-        entries.entries.removeIf { !it.value.work.isActive && at - it.value.startedAtMs >= ttlMs }
+        entries.entries.removeIf { !it.value.work.isActive && at >= it.value.expiresAtMs }
         if (entries.size >= MAX_ENTRIES) {
             entries.entries
                 .filterNot { it.value.work.isActive }
