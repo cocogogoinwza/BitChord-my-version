@@ -479,6 +479,49 @@ class WordSyncTest {
         assertEquals(6f, repeated.revealedChars(2_000), 0.01f)
     }
 
+    @Test
+    fun `revealedChars handles out-of-order word timestamps monotonically`() {
+        val lateSpike = LyricLine(
+            timeMs = 10_438,
+            text = "Didn't notice you walking all over",
+            words = listOf(
+                LyricWord(10_438, 10_765, "Didn't"),
+                LyricWord(10_765, 11_241, "notice"),
+                LyricWord(12_100, 12_200, "you"),
+                LyricWord(11_407, 11_764, "walking"),
+                LyricWord(11_764, 11_943, "all"),
+                LyricWord(11_943, 12_282, "over"),
+            ),
+        )
+        var previous = -1f
+        for (ms in 10_400L..12_350L step 25L) {
+            val value = lateSpike.revealedChars(ms)
+            assertTrue("lateSpike regressed at $ms: $value < $previous", value >= previous)
+            previous = value
+        }
+        // Should sweep past "notice you " (18 chars) into "walking" (18..25) and "all" (26..29).
+        assertTrue("expected sweep inside 'walking' at 11_600ms, got ${lateSpike.revealedChars(11_600)}", lateSpike.revealedChars(11_600) in 18f..25f)
+        assertTrue("expected sweep inside 'all' at 11_850ms, got ${lateSpike.revealedChars(11_850)}", lateSpike.revealedChars(11_850) in 26f..29f)
+
+        val earlyDipAndInverted = LyricLine(
+            timeMs = 1_000,
+            text = "one two three four",
+            words = listOf(
+                LyricWord(1_000, 1_500, "one"),
+                LyricWord(1_500, 2_000, "two"),
+                LyricWord(1_200, 1_100, "three"),
+                LyricWord(2_500, 3_000, "four"),
+            ),
+        )
+        previous = -1f
+        for (ms in 900L..3_100L step 25L) {
+            val value = earlyDipAndInverted.revealedChars(ms)
+            assertTrue("earlyDip regressed at $ms: $value < $previous", value >= previous)
+            previous = value
+        }
+        assertEquals(earlyDipAndInverted.text.length.toFloat(), earlyDipAndInverted.revealedChars(3_000), 0.01f)
+    }
+
     // ---- Words held long enough to animate letter by letter -----------------
 
     private fun held(text: String, heldMs: Long) = LyricLine(

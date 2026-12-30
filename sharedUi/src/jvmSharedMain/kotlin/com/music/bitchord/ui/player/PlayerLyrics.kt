@@ -1180,14 +1180,15 @@ private fun rememberLyricClock(
         if (!isPlaying || !active || !foreground) return@LaunchedEffect
         engine.restart()
         if (deadlineSchedule == null) {
+            var lastClockNanos = Long.MIN_VALUE
             while (true) {
                 withFrameNanos { frameNanos ->
                     // Readings are stamped on the System.nanoTime clock. The frame
                     // time is that clock too wherever it is a vsync stamp, and is
                     // preferred for being evenly spaced; anywhere it is not, the
                     // two are seconds apart and the real clock is used instead.
-                    val system = System.nanoTime()
-                    val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                    val now = monotonicFrameClockNanos(frameNanos, System.nanoTime(), lastClockNanos)
+                    lastClockNanos = now
                     clock.longValue = engine.frame(nanosToMs(now), playhead.reading(isPlaying))
                 }
             }
@@ -1195,6 +1196,7 @@ private fun rememberLyricClock(
             var firstSample = true
             var lastPublishedDiscontinuity = Long.MIN_VALUE
             var lastBucket = Int.MIN_VALUE
+            var lastClockNanos = Long.MIN_VALUE
             fun publishIfNeeded(pos: Long, discontinuity: Long, force: Boolean) {
                 val bucket = deadlineSchedule.bucketIndex(pos)
                 if (force ||
@@ -1209,7 +1211,10 @@ private fun rememberLyricClock(
                 }
             }
             snapshotFlow { playhead.reading(isPlaying) }.collectLatest { reading ->
-                val initialPos = engine.frame(nanosToMs(System.nanoTime()), reading)
+                val initialSys = System.nanoTime()
+                val initialNow = monotonicFrameClockNanos(initialSys, initialSys, lastClockNanos)
+                lastClockNanos = initialNow
+                val initialPos = engine.frame(nanosToMs(initialNow), reading)
                 if (!reading.isPlaying) {
                     clock.longValue = initialPos
                     lastBucket = deadlineSchedule.bucketIndex(initialPos)
@@ -1229,8 +1234,8 @@ private fun rememberLyricClock(
                     ) ?: break
                     if (sleepMs == 0L) {
                         pos = withFrameNanos { frameNanos ->
-                            val system = System.nanoTime()
-                            val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                            val now = monotonicFrameClockNanos(frameNanos, System.nanoTime(), lastClockNanos)
+                            lastClockNanos = now
                             val liveReading = playhead.reading(isPlaying)
                             engine.frame(nanosToMs(now), liveReading).also { p ->
                                 publishIfNeeded(p, liveReading.discontinuity, force = false)
@@ -1239,7 +1244,10 @@ private fun rememberLyricClock(
                     } else {
                         delay(sleepMs)
                         val liveReading = playhead.reading(isPlaying)
-                        pos = engine.frame(nanosToMs(System.nanoTime()), liveReading)
+                        val wakeSys = System.nanoTime()
+                        val wakeNow = monotonicFrameClockNanos(wakeSys, wakeSys, lastClockNanos)
+                        lastClockNanos = wakeNow
+                        pos = engine.frame(nanosToMs(wakeNow), liveReading)
                         if (!liveReading.isPlaying) {
                             clock.longValue = pos
                             break
@@ -1255,6 +1263,22 @@ private fun rememberLyricClock(
 
 /** A frame time this close to [System.nanoTime] is on the same clock. */
 private const val SAME_CLOCK_NANOS = 250_000_000L
+
+/** Keeps the frame clock monotonic when falling back to [System.nanoTime] across stalls. */
+internal fun monotonicFrameClockNanos(
+    frameNanos: Long,
+    systemNanos: Long,
+    lastNanos: Long,
+): Long = if (
+    abs(systemNanos - frameNanos) < SAME_CLOCK_NANOS &&
+    (lastNanos == Long.MIN_VALUE || frameNanos > lastNanos)
+) {
+    frameNanos
+} else if (lastNanos == Long.MIN_VALUE) {
+    systemNanos
+} else {
+    maxOf(systemNanos, lastNanos)
+}
 
 /**
  * A lyric line with the sung part of it lit, the rest dimmed, and the boundary
@@ -2017,7 +2041,7 @@ private fun horizontalAt(
         if (rawNext > lineEndVisible) {
             // At or past the visible end: use the all-end edge.
             val rtl = layout.getParagraphDirection(
-                visualLine.coerceAtMost(lineEndAll).coerceIn(0, textLen - 1)
+                lineStart.coerceIn(0, (textLen - 1).coerceAtLeast(0))
             ) == androidx.compose.ui.text.style.ResolvedTextDirection.Rtl
             val farLeft = layout.getLineLeft(visualLine)
             val farRight = layout.getLineRight(visualLine)

@@ -6,6 +6,7 @@ import com.music.bitchord.data.lyrics.LyricWord
 import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.ui.player.LyricClock
 import com.music.bitchord.ui.player.LyricPlayhead
+import com.music.bitchord.ui.player.monotonicFrameClockNanos
 import kotlin.math.abs
 import kotlin.random.Random
 import org.junit.Assert.assertEquals
@@ -537,5 +538,63 @@ class LyricClockTest {
             readingAt = { taken -> 10_000 + taken.toLong() - if (taken >= 3_000) 1_500 else 0 },
         )
         assertTrue(abs(last - (15_000 - 1_500)) < 40)
+    }
+
+    @Test fun stalled100msReadingsDoNotPoisonRateOrLeaveStutterAfterCatchUp() {
+        val clock = LyricClock(10_000)
+        var now = 0.0
+        var previous = Long.MIN_VALUE
+        while (now <= 3_000.0) {
+            val taken = (now / 100.0).toLong() * 100.0
+            val reported = if (taken < 1_000.0) 10_000L else 10_000L + taken.toLong()
+            val shown = clock.frame(now, reported, taken, discontinuity = 0)
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            if (taken < 1_000.0) {
+                assertTrue("rate poisoned during stall at $now: ${clock.currentRate}", clock.currentRate >= 0.9)
+            }
+            if (taken >= 1_100.0) {
+                assertTrue("rate stayed low after re-anchor at $now: ${clock.currentRate}", clock.currentRate >= 0.9)
+            }
+            previous = shown
+            now += frameMs
+        }
+        assertTrue("did not converge after catch-up: $previous", abs(previous - 13_000L) < 40L)
+    }
+
+    @Test fun learnsFasterPlaybackRateUnder100msPolling() {
+        val clock = LyricClock(10_000)
+        var now = 0.0
+        var previous = Long.MIN_VALUE
+        while (now <= 4_000.0) {
+            val taken = (now / 100.0).toLong() * 100.0
+            val reported = 10_000L + (taken * 1.25).toLong()
+            val shown = clock.frame(now, reported, taken, discontinuity = 0)
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            if (now >= 2_000.0) {
+                val error = abs(shown - (10_000.0 + now * 1.25))
+                assertTrue("off by $error at $now", error < 40.0)
+            }
+            previous = shown
+            now += frameMs
+        }
+        assertTrue("expected rate ~1.25, got ${clock.currentRate}", abs(clock.currentRate - 1.25) < 0.02)
+    }
+
+    @Test fun monotonicFrameClockNeverStepsBackwardAfterStall() {
+        val base = 1_000_000_000L
+        val t1 = monotonicFrameClockNanos(frameNanos = base, systemNanos = base + 4_000_000L, lastNanos = Long.MIN_VALUE)
+        assertEquals(base, t1)
+
+        val t2 = monotonicFrameClockNanos(frameNanos = base + 16_000_000L, systemNanos = base + 900_000_000L, lastNanos = t1)
+        assertEquals(base + 900_000_000L, t2)
+
+        val t3 = monotonicFrameClockNanos(frameNanos = base + 890_000_000L, systemNanos = base + 916_000_000L, lastNanos = t2)
+        assertEquals(base + 916_000_000L, t3)
+
+        val t3Clamped = monotonicFrameClockNanos(frameNanos = base + 890_000_000L, systemNanos = base + 895_000_000L, lastNanos = t2)
+        assertEquals(t2, t3Clamped)
+
+        val t4 = monotonicFrameClockNanos(frameNanos = base + 932_000_000L, systemNanos = base + 936_000_000L, lastNanos = t3)
+        assertEquals(base + 932_000_000L, t4)
     }
 }

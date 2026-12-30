@@ -281,6 +281,52 @@ data class LyricLine(
         }
 
     /**
+     * Normalized word `[startMs, endMs]` pairs packed as `[s0, e0, s1, e1, ...]`,
+     * computed only when a provider emits non-monotonic or inverted word times.
+     */
+    private val normalizedWordRanges: LongArray? by lazy(LazyThreadSafetyMode.NONE) {
+        val n = words.size
+        if (n == 0) return@lazy null
+        var monotonic = true
+        var prevStart = Long.MIN_VALUE
+        for (i in 0 until n) {
+            val w = words[i]
+            if (w.endMs < w.startMs || w.startMs < prevStart) {
+                monotonic = false
+                break
+            }
+            prevStart = w.startMs
+        }
+        if (monotonic) return@lazy null
+        val starts = LongArray(n) { words[it].startMs }
+        val ends = LongArray(n) { maxOf(words[it].startMs, words[it].endMs) }
+        for (i in n - 2 downTo 0) {
+            if (starts[i] > starts[i + 1]) {
+                val isLateSpike = if (i > 0) starts[i + 1] >= starts[0] else (n > 2 && starts[0] > starts[2])
+                if (isLateSpike) {
+                    starts[i] = if (i > 0) minOf(ends[i - 1], starts[i + 1]) else starts[i + 1]
+                    ends[i] = starts[i + 1]
+                }
+            }
+        }
+        for (i in 1 until n) {
+            if (starts[i] < starts[i - 1]) {
+                val ceiling = if (i + 1 < n && starts[i + 1] >= starts[i - 1]) starts[i + 1] else ends[i - 1]
+                starts[i] = maxOf(starts[i - 1], minOf(ends[i - 1], ceiling))
+            }
+            if (ends[i] < starts[i]) {
+                ends[i] = starts[i]
+            }
+        }
+        LongArray(n * 2).also { out ->
+            for (i in 0 until n) {
+                out[i * 2] = starts[i]
+                out[i * 2 + 1] = ends[i]
+            }
+        }
+    }
+
+    /**
      * How far through the line the singing has got, 0..1, as a fractional
      * index into [text]. The sweep reveals up to this character.
      *
@@ -297,22 +343,35 @@ data class LyricLine(
         }
         if (words.isEmpty()) return if (positionMs >= timeMs) text.length.toFloat() else 0f
         val spans = wordSpans
+        val normalized = normalizedWordRanges
         for (index in words.indices) {
             val word = words[index]
             val span = spans[index]
             val start = span.first
             val end = start + word.text.length
-            if (positionMs < word.startMs) return start.toFloat()
-            if (positionMs < word.endMs) return start + word.charsSungAt(positionMs)
+            val wordStart = if (normalized != null) normalized[index * 2] else word.startMs
+            val wordEnd = if (normalized != null) normalized[index * 2 + 1] else word.endMs
+            if (positionMs < wordStart) return start.toFloat()
+            if (positionMs < wordEnd) {
+                return if (wordStart == word.startMs && wordEnd == word.endMs) {
+                    start + word.charsSungAt(positionMs)
+                } else {
+                    val wordSpan = (wordEnd - wordStart).coerceAtLeast(1L)
+                    start + (positionMs - wordStart).toFloat() / wordSpan * word.text.length
+                }
+            }
             // Past this word: the trailing space fills over the pause before
             // the next one, so the highlight keeps creeping instead of resting
             // on the word's last letter.
-            val next = words.getOrNull(index + 1)
-            if (next != null && positionMs < next.startMs) {
-                val gapStart = spans[index + 1].first
-                val pause = (next.startMs - word.endMs).coerceAtLeast(1L)
-                val through = (positionMs - word.endMs).toFloat() / pause
-                return end + through * (gapStart - end)
+            val nextIndex = index + 1
+            if (nextIndex < words.size) {
+                val nextStart = if (normalized != null) normalized[nextIndex * 2] else words[nextIndex].startMs
+                if (positionMs < nextStart) {
+                    val gapStart = spans[nextIndex].first
+                    val pause = (nextStart - wordEnd).coerceAtLeast(1L)
+                    val through = (positionMs - wordEnd).toFloat() / pause
+                    return end + through * (gapStart - end)
+                }
             }
         }
         return text.length.toFloat()

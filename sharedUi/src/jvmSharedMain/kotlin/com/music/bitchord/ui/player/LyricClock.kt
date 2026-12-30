@@ -272,7 +272,11 @@ internal class LyricClock(startMs: Long) {
     private fun anchor(atMs: Double, positionMs: Long, continues: Boolean = false) {
         anchorAtMs = atMs
         anchorMs = positionMs.toDouble()
-        if (!continues) historySize = 0
+        if (!continues) {
+            historySize = 0
+            rate = 1.0
+            rateSettled = false
+        }
         if (historySize == HISTORY) {
             historyAt.copyInto(historyAt, 0, 1, HISTORY)
             historyMs.copyInto(historyMs, 0, 1, HISTORY)
@@ -300,15 +304,21 @@ internal class LyricClock(startMs: Long) {
         while (oldest < newest && historyAt[newest] - historyAt[oldest] > RATE_WINDOW_MS) oldest++
         val span = historyAt[newest] - historyAt[oldest]
         if (span >= MIN_RATE_SPAN_MS) {
-            rate = ((historyMs[newest] - historyMs[oldest]) / span).coerceIn(MIN_RATE, MAX_RATE)
+            val deltaMs = historyMs[newest] - historyMs[oldest]
+            if (deltaMs <= 0.0) return
+            rate = (deltaMs / span).coerceIn(MIN_RATE, MAX_RATE)
             rateSettled = true
             return
         }
-        // Not enough of a stretch yet: a rough step from the last two, so the
-        // first second of a song at 1.5x is not spent believing it is at 1x.
-        val pairSpan = historyAt[newest] - historyAt[newest - 1]
-        if (!rateSettled && pairSpan >= MIN_PAIR_SPAN_MS) {
-            val measured = ((historyMs[newest] - historyMs[newest - 1]) / pairSpan)
+        // Not enough of a stretch yet: a rough step from the nearest pair at
+        // least [MIN_PAIR_SPAN_MS] apart, so the first second of a song at 1.5x
+        // is not spent believing it is at 1x even under fast polling.
+        var prev = newest - 1
+        while (prev > 0 && historyAt[newest] - historyAt[prev] < MIN_PAIR_SPAN_MS) prev--
+        val pairSpan = historyAt[newest] - historyAt[prev]
+        val pairDelta = historyMs[newest] - historyMs[prev]
+        if (!rateSettled && pairSpan >= MIN_PAIR_SPAN_MS && pairDelta > 0.0) {
+            val measured = (pairDelta / pairSpan)
                 .coerceIn(MIN_RATE, MAX_RATE)
             rate += (measured - rate) * PAIR_LEARNING
         }
@@ -406,7 +416,7 @@ private const val MAX_REJECTIONS = 2
  */
 private const val MIN_RATE_SPAN_MS = 900.0
 private const val RATE_WINDOW_MS = 4_000.0
-private const val HISTORY = 16
+private const val HISTORY = 64
 
 /** Before then, a rough step from each pair at least this far apart. */
 private const val MIN_PAIR_SPAN_MS = 300.0
@@ -423,12 +433,12 @@ private const val MAX_RATE = 4.0
  * correction never reads as anything; and at half speed at the slowest, the
  * words never read as stopped.
  */
-private const val CORRECTION_MS = 200.0
-private const val MAX_SLEW = 0.50
+private const val CORRECTION_MS = 600.0
+private const val MAX_SLEW = 0.25
 private const val MAX_SLOW = 0.5
 
 /** Behind by this much, the words catch up over [GLIDE_MS] rather than by running fast. */
-private const val GLIDE_FROM_MS = 180.0
+private const val GLIDE_FROM_MS = 300.0
 
 /** am-lyrics eases its rewinds over 260 ms with the same smoothstep. */
 private const val GLIDE_MS = 260.0
