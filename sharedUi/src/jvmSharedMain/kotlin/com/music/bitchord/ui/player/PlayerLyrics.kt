@@ -443,7 +443,7 @@ private val LINE_FALLOFF_ALPHA = floatArrayOf(1f, 0.74f, 0.62f, 0.50f, 0.40f)
  * last entry is still a floor, not zero — the bottom of the screen stays
  * readable at a glance.
  */
-private val LINE_FALLOFF_ALPHA_PHONE = floatArrayOf(1f, 0.68f, 0.54f, 0.44f, 0.36f, 0.30f)
+private val LINE_FALLOFF_ALPHA_PHONE = floatArrayOf(1f, 0.72f, 0.62f, 0.54f, 0.47f, 0.42f)
 
 internal fun lyricFalloffAlpha(distance: Int, centerFocus: Boolean): Float {
     val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
@@ -458,8 +458,8 @@ internal const val PAST_LINE_BLUR_STEP_DP = 0.2f
 internal val PAST_LINE_BLUR_MAX_STEPS =
     (PAST_LINE_BLUR.value / PAST_LINE_BLUR_STEP_DP).roundToInt()
 
-private val INACTIVE_LINE_BLUR_DP = floatArrayOf(0f, 1.4f, 2.4f, 3.4f, 4.4f, 5.2f)
-private val PAST_LINE_BLUR_DP = floatArrayOf(0f, 2.2f, 3.4f, 4.4f, 5.2f)
+private val INACTIVE_LINE_BLUR_DP = floatArrayOf(0f, 1.0f, 1.7f, 2.3f, 2.9f, 3.4f)
+private val PAST_LINE_BLUR_DP = floatArrayOf(0f, 1.8f, 2.6f, 3.4f, 4.0f)
 
 internal val HEADER_OVERLAP_BLUR = 8.dp
 internal val LYRIC_BLUR_MAX_DP = maxOf(PAST_LINE_BLUR, HEADER_OVERLAP_BLUR)
@@ -2474,8 +2474,8 @@ internal val LYRICS_TOP_MASK_HEIGHT = 36.dp
 internal val LYRICS_HEADER_MASK_TOP_INSET = 18.dp
 internal val LYRICS_HEADER_MASK_SPAN = 78.dp
 internal val LYRICS_HEADER_FOCUS_TOP = 46.dp
-internal val LYRICS_BOTTOM_CONTROLS_CLEARANCE = 48.dp
-internal val LYRICS_BOTTOM_CONTROLS_FADE = 32.dp
+internal val LYRICS_BOTTOM_CONTROLS_CLEARANCE = 28.dp
+internal val LYRICS_BOTTOM_CONTROLS_FADE = 24.dp
 private val LYRICS_BOTTOM_EDGE_FADE = 64.dp
 internal const val TOP_FADE_MIN_ALPHA = 0.01f
 
@@ -2887,6 +2887,9 @@ internal fun LyricsPanel(
     val bottomClearancePxProvider: () -> Float = {
         bottomClearanceFraction().coerceIn(0f, 1f) * bottomControlsClearancePx
     }
+    val bottomEdgeFadePxProvider: () -> Float = {
+        bottomEdgeFadePx * (1f - bottomClearanceFraction().coerceIn(0f, 1f))
+    }
     val maxStaggerPx = with(edgeDensity) { MAX_STAGGER_DELTA.toPx() }
     val hasHeaderOverlap = headerOverlap > 0.dp && !(centerFocus && isSynced)
     val topMaskStartDp = if (hasHeaderOverlap) LYRICS_HEADER_MASK_TOP_INSET else 0.dp
@@ -3134,7 +3137,7 @@ internal fun LyricsPanel(
                                     itemSizePx = item.size.toFloat(),
                                     viewportHeightPx = layoutInfo.viewportSize.height.toFloat(),
                                     topFadePx = topEdgeFadePx,
-                                    bottomFadePx = bottomEdgeFadePx,
+                                    bottomFadePx = bottomEdgeFadePxProvider(),
                                     topClearPx = effectiveTopClearPx,
                                 )
                             }
@@ -3388,6 +3391,7 @@ internal fun LyricsPanel(
                     translationProgress = translationProgress,
                     topEdgeFadePx = topEdgeFadePx,
                     bottomEdgeFadePx = bottomEdgeFadePx,
+                    bottomEdgeFadePxProvider = bottomEdgeFadePxProvider,
                     topEdgeClearPx = effectiveTopClearPx,
                     topMaskStartPx = topMaskStartPx,
                     topMaskEndPx = topMaskEndPx,
@@ -3436,6 +3440,7 @@ private fun LyricRowItem(
     translationProgress: State<Float>?,
     topEdgeFadePx: Float,
     bottomEdgeFadePx: Float,
+    bottomEdgeFadePxProvider: () -> Float,
     topEdgeClearPx: Float,
     topMaskStartPx: Float,
     topMaskEndPx: Float,
@@ -3592,7 +3597,7 @@ private fun LyricRowItem(
                 itemSizePx = item.size.toFloat(),
                 viewportHeightPx = layoutInfo.viewportSize.height.toFloat(),
                 topFadePx = topEdgeFadePx,
-                bottomFadePx = bottomEdgeFadePx,
+                bottomFadePx = bottomEdgeFadePxProvider(),
                 topClearPx = topEdgeClearPx,
             )
         }
