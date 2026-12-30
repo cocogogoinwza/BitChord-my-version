@@ -458,11 +458,14 @@ internal const val PAST_LINE_BLUR_STEP_DP = 0.2f
 internal val PAST_LINE_BLUR_MAX_STEPS =
     (PAST_LINE_BLUR.value / PAST_LINE_BLUR_STEP_DP).roundToInt()
 
-private val INACTIVE_LINE_BLUR_DP = floatArrayOf(0f, 1.0f, 1.7f, 2.3f, 2.9f, 3.4f)
-private val PAST_LINE_BLUR_DP = floatArrayOf(0f, 1.8f, 2.6f, 3.4f, 4.0f)
+private val INACTIVE_LINE_BLUR_DP = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f)
+private val PAST_LINE_BLUR_DP = floatArrayOf(0f, 1.0f, 1.0f, 1.7f, 2.4f)
 
-internal val HEADER_OVERLAP_BLUR = 8.dp
-internal val LYRIC_BLUR_MAX_DP = maxOf(PAST_LINE_BLUR, HEADER_OVERLAP_BLUR)
+internal val LYRIC_BLUR_MAX_DP = maxOf(
+    PAST_LINE_BLUR.value,
+    PAST_LINE_BLUR_DP.max(),
+    INACTIVE_LINE_BLUR_DP.max(),
+).dp
 internal val LYRIC_BLUR_MAX_STEPS =
     (LYRIC_BLUR_MAX_DP.value / PAST_LINE_BLUR_STEP_DP).roundToInt()
 
@@ -490,22 +493,24 @@ internal fun lyricInactiveLineTargetBlurDp(
     return table[abs(offsetFromAnchor).coerceIn(0, table.lastIndex)]
 }
 
-internal fun lyricHeaderZoneBlurDp(
-    itemTopPx: Float,
-    itemSizePx: Float,
-    headerBlurEndPx: Float,
-    headerBlurStartPx: Float,
-    blurEnabled: Boolean,
-    picking: Boolean,
-): Float {
-    if (!blurEnabled || picking || itemSizePx <= 0f) return 0f
-    val span = headerBlurEndPx - headerBlurStartPx
-    if (span <= 0f) return 0f
-    val probeY = itemTopPx + minOf(itemSizePx * 0.5f, span * 0.65f)
-    if (probeY >= headerBlurEndPx) return 0f
-    val progress = ((headerBlurEndPx - probeY) / span).coerceIn(0f, 1f)
-    return smootherStep(progress) * HEADER_OVERLAP_BLUR.value
+internal fun lyricFocusAnchorLine(
+    leadLine: Int,
+    scrollLine: Int,
+    isPlaying: Boolean,
+): Int = if (!isPlaying) {
+    scrollLine
+} else if (leadLine >= 0) {
+    leadLine
+} else {
+    scrollLine
 }
+
+internal fun lyricBlurSuppressed(
+    isPlaying: Boolean,
+    browsingByDrag: Boolean,
+    isScrollInProgress: Boolean,
+    picking: Boolean,
+): Boolean = picking || if (isPlaying) browsingByDrag else isScrollInProgress
 
 internal fun lyricBlurStep(blurDp: Float): Int {
     if (!blurDp.isFinite() || blurDp <= PAST_LINE_BLUR_STEP_DP * 0.5f) return 0
@@ -517,8 +522,7 @@ internal fun lyricBlurDpForStep(step: Int): Float =
 
 /**
  * Panel-wide cache of `0.2.dp`-quantized [BlurEffect] instances so past lines
- * and header-overlapping rows animate blur inside their existing [graphicsLayer]
- * with zero per-frame allocations.
+ * animate blur inside their existing [graphicsLayer] with zero per-frame allocations.
  */
 @Stable
 internal class LyricBlurCache(
@@ -718,7 +722,7 @@ private val LYRIC_SCROLL_SPRING = spring<Float>(
 private const val LYRIC_SCROLL_SETTLE_MS = 700
 private val LYRIC_SCROLL_OMEGA_PER_MS = kotlin.math.sqrt(LYRIC_SCROLL_STIFFNESS) / 1000f
 private const val LYRIC_SETTLE_MS = 400
-internal const val LYRIC_BLUR_SETTLE_MS = 520
+internal const val LYRIC_BLUR_SETTLE_MS = LYRIC_SETTLE_MS
 
 /**
  * Exact normalized progress of the critically-damped [LYRIC_SCROLL_SPRING]
@@ -2470,10 +2474,7 @@ internal fun rememberPlayerControlsOnScroll(
 
 internal val LYRICS_TOP_EDGE_FADE = 72.dp
 internal val LYRICS_TOP_EDGE_CLEAR = 24.dp
-internal val LYRICS_TOP_MASK_HEIGHT = 36.dp
-internal val LYRICS_HEADER_MASK_TOP_INSET = 18.dp
-internal val LYRICS_HEADER_MASK_SPAN = 78.dp
-internal val LYRICS_HEADER_FOCUS_TOP = 46.dp
+internal val LYRICS_TOP_MASK_HEIGHT = 28.dp
 internal val LYRICS_BOTTOM_CONTROLS_CLEARANCE = 28.dp
 internal val LYRICS_BOTTOM_CONTROLS_FADE = 24.dp
 private val LYRICS_BOTTOM_EDGE_FADE = 64.dp
@@ -2482,11 +2483,6 @@ internal const val TOP_FADE_MIN_ALPHA = 0.01f
 private val LYRICS_TOP_MASK_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
     val t = i / FADE_CURVE_STOPS.toFloat()
     t to Color.Black.copy(alpha = smootherStep(t))
-}
-
-private val LYRICS_HEADER_MASK_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
-    val t = i / FADE_CURVE_STOPS.toFloat()
-    t to Color.Black.copy(alpha = smootherStep(t) * t)
 }
 
 private val LYRICS_BOTTOM_MASK_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
@@ -2543,13 +2539,12 @@ internal fun isRowVisibleInTopFadeMask(
     bottomFadePx: Float,
     topClearPx: Float,
     glowRoomPx: Float,
-    topMaskStartPx: Float = 0f,
 ): Boolean {
-    if (viewportHeightPx <= 0f || topMaskPx <= topMaskStartPx || itemSizePx <= 0f) return false
+    if (viewportHeightPx <= 0f || topMaskPx <= 0f || itemSizePx <= 0f) return false
     val contentTriggerY = (topMaskPx - glowRoomPx).coerceAtLeast(0f)
     if (itemTopPx >= contentTriggerY) return false
     val itemBottomPx = itemTopPx + itemSizePx
-    if (itemBottomPx <= topMaskStartPx) return false
+    if (itemBottomPx <= 0f) return false
     return lyricRowEdgeAlpha(
         itemTopPx = itemTopPx,
         itemSizePx = itemSizePx,
@@ -2563,24 +2558,20 @@ internal fun isRowVisibleInTopFadeMask(
 private fun Modifier.lyricRowTopFadeMask(
     index: Int,
     listState: LazyListState,
-    topMaskStartPx: Float = 0f,
     topMaskEndPx: Float,
     topFadePx: Float,
     bottomFadePx: Float,
     topClearPx: Float,
-    useHeaderCurve: Boolean = false,
     staggerYProvider: () -> Float = { 0f },
 ): Modifier = drawWithCache {
     val widthPx = size.width
     val heightPx = size.height
-    val maskStartPx = topMaskStartPx.coerceAtLeast(0f)
-    val maskEndPx = topMaskEndPx.roundToInt().toFloat().coerceAtLeast(maskStartPx)
+    val maskEndPx = topMaskEndPx.roundToInt().toFloat().coerceAtLeast(0f)
     val glowRoomPx = GLOW_ROOM.toPx()
     val paint = Paint()
-    val stops = if (useHeaderCurve) LYRICS_HEADER_MASK_STOPS else LYRICS_TOP_MASK_STOPS
 
     onDrawWithContent {
-        if (maskEndPx <= maskStartPx || widthPx <= 0f || heightPx <= 0f) {
+        if (maskEndPx <= 0f || widthPx <= 0f || heightPx <= 0f) {
             drawContent()
             return@onDrawWithContent
         }
@@ -2593,15 +2584,10 @@ private fun Modifier.lyricRowTopFadeMask(
         val itemTopPx = (item.offset - layoutInfo.viewportStartOffset).toFloat()
         val staggerY = staggerYProvider()
         val visualTopPx = itemTopPx + staggerY
-        val localMaskTop = maskStartPx - itemTopPx
+        val localMaskTop = -itemTopPx
         val localMaskBottom = maskEndPx - itemTopPx
         val drawMinY = minOf(0f, staggerY)
         val drawMaxY = maxOf(heightPx, heightPx + staggerY)
-        // Entire row is above the 0% stop of the header fade band: skip draw completely
-        // so nothing leaks unmasked above the top inset.
-        if (maskStartPx > 0f && drawMaxY <= localMaskTop) {
-            return@onDrawWithContent
-        }
         if (!isRowVisibleInTopFadeMask(
                 itemTopPx = visualTopPx,
                 itemSizePx = item.size.toFloat(),
@@ -2611,7 +2597,6 @@ private fun Modifier.lyricRowTopFadeMask(
                 bottomFadePx = bottomFadePx,
                 topClearPx = topClearPx,
                 glowRoomPx = glowRoomPx,
-                topMaskStartPx = maskStartPx,
             )
         ) {
             drawContent()
@@ -2631,7 +2616,7 @@ private fun Modifier.lyricRowTopFadeMask(
             }
         }
         val topBrush = Brush.verticalGradient(
-            *stops,
+            *LYRICS_TOP_MASK_STOPS,
             startY = localMaskTop,
             endY = localMaskBottom,
         )
@@ -2778,11 +2763,6 @@ internal fun LyricsPanel(
      * to clear the deep fade it lays over the panel's top.
      */
     focusTop: Dp? = null,
-    /**
-     * Vertical height of an overlapping mini-header above the panel so rows can
-     * scroll smoothly behind it with a wider fade mask and header-zone blur.
-     */
-    headerOverlap: Dp = 0.dp,
     /** 0..1 fraction of [LYRICS_BOTTOM_CONTROLS_CLEARANCE] reserved above bottom floating toggles. */
     bottomClearanceFraction: () -> Float = { 0f },
     modifier: Modifier = Modifier,
@@ -2840,10 +2820,13 @@ internal fun LyricsPanel(
     // What the stack arranges itself around. The outgoing line starts dimming
     // as the panel leaves it rather than when its last word ends, so the dim,
     // the blur and the movement are one gesture.
-    val focusLineState = remember(leadLineState, scrollLineState) {
+    val focusLineState = remember(leadLineState, scrollLineState, panelPlaying) {
         derivedStateOf {
-            val lead = leadLineState.value
-            if (lead >= 0) lead else scrollLineState.value
+            lyricFocusAnchorLine(
+                leadLine = leadLineState.value,
+                scrollLine = scrollLineState.value,
+                isPlaying = panelPlaying,
+            )
         }
     }
     val listState = rememberLazyListState()
@@ -2860,6 +2843,18 @@ internal fun LyricsPanel(
     // While picking lines, the panel must not auto-scroll — the reader needs
     // the list to stay put so they can tap the lines they want.
     val browsing = browsingByDrag || picking
+    // When paused, browsingByDrag stays set (no auto-follow snap-back), so
+    // suppress blur only during active scrolling or line picking.
+    val blurBrowsingState = remember(listState, panelPlaying, browsingByDrag, picking) {
+        derivedStateOf {
+            lyricBlurSuppressed(
+                isPlaying = panelPlaying,
+                browsingByDrag = browsingByDrag,
+                isScrollInProgress = listState.isScrollInProgress,
+                picking = picking,
+            )
+        }
+    }
     val onBottomHalfTap: () -> Unit = {
         // A pick has the whole panel to itself: the controls that a tap down
         // there would pull back in are the player's transport, and it must not
@@ -2891,18 +2886,7 @@ internal fun LyricsPanel(
         bottomEdgeFadePx * (1f - bottomClearanceFraction().coerceIn(0f, 1f))
     }
     val maxStaggerPx = with(edgeDensity) { MAX_STAGGER_DELTA.toPx() }
-    val hasHeaderOverlap = headerOverlap > 0.dp && !(centerFocus && isSynced)
-    val topMaskStartDp = if (hasHeaderOverlap) LYRICS_HEADER_MASK_TOP_INSET else 0.dp
-    val topMaskEndDp = if (hasHeaderOverlap) {
-        maxOf(LYRICS_HEADER_MASK_TOP_INSET + LYRICS_HEADER_MASK_SPAN, headerOverlap + 36.dp)
-    } else {
-        LYRICS_TOP_MASK_HEIGHT
-    }
-    val topMaskStartPx = with(edgeDensity) { topMaskStartDp.toPx() }
-    val topMaskEndPx = with(edgeDensity) { topMaskEndDp.toPx() }
-    val effectiveTopClearPx = if (hasHeaderOverlap) topMaskStartPx else topEdgeClearPx
-    val headerBlurStartPx = if (hasHeaderOverlap) topMaskStartPx else 0f
-    val headerBlurEndPx = if (hasHeaderOverlap) topMaskEndPx else 0f
+    val topMaskEndPx = with(edgeDensity) { LYRICS_TOP_MASK_HEIGHT.toPx() }
 
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
@@ -3057,9 +3041,7 @@ internal fun LyricsPanel(
     }
 
     if (lines.isEmpty()) {
-        val empty = modifier
-            .padding(top = if (centered) 0.dp else headerOverlap)
-            .revealLyricsControlsOnTap(!controlsOpen, onBottomHalfTap)
+        val empty = modifier.revealLyricsControlsOnTap(!controlsOpen, onBottomHalfTap)
         // "None" is a finding, and it is only worth reporting once the lookup
         // has actually come back with it.
         if (looking) {
@@ -3096,7 +3078,7 @@ internal fun LyricsPanel(
             top = if (centered) {
                 with(LocalDensity.current) { viewportHeight.toDp() } * 0.5f
             } else {
-                (focusTop ?: if (headerOverlap > 0.dp) LYRICS_HEADER_FOCUS_TOP else 40.dp) + headerOverlap - GLOW_ROOM
+                (focusTop ?: 40.dp) - GLOW_ROOM
             },
             bottom = with(LocalDensity.current) { viewportHeight.toDp() } * 0.8f,
             start = PLAYER_GUTTER - GLOW_ROOM,
@@ -3113,12 +3095,10 @@ internal fun LyricsPanel(
                         .lyricRowTopFadeMask(
                             index = index,
                             listState = listState,
-                            topMaskStartPx = topMaskStartPx,
                             topMaskEndPx = topMaskEndPx,
                             topFadePx = topEdgeFadePx,
                             bottomFadePx = bottomEdgeFadePx,
-                            topClearPx = effectiveTopClearPx,
-                            useHeaderCurve = hasHeaderOverlap,
+                            topClearPx = topEdgeClearPx,
                         )
                         .lyricRowBottomFadeMask(
                             index = index,
@@ -3138,31 +3118,10 @@ internal fun LyricsPanel(
                                     viewportHeightPx = layoutInfo.viewportSize.height.toFloat(),
                                     topFadePx = topEdgeFadePx,
                                     bottomFadePx = bottomEdgeFadePxProvider(),
-                                    topClearPx = effectiveTopClearPx,
+                                    topClearPx = topEdgeClearPx,
                                 )
-                            }
-                            val headerBlur = if (
-                                item != null &&
-                                edgeAlpha > TOP_FADE_MIN_ALPHA &&
-                                headerBlurEndPx > headerBlurStartPx
-                            ) {
-                                lyricHeaderZoneBlurDp(
-                                    itemTopPx = (item.offset - layoutInfo.viewportStartOffset).toFloat(),
-                                    itemSizePx = item.size.toFloat(),
-                                    headerBlurEndPx = headerBlurEndPx,
-                                    headerBlurStartPx = headerBlurStartPx,
-                                    blurEnabled = blurEnabled,
-                                    picking = picking,
-                                )
-                            } else {
-                                0f
                             }
                             alpha = edgeAlpha
-                            renderEffect = if (edgeAlpha > TOP_FADE_MIN_ALPHA) {
-                                blurCache.effectFor(headerBlur)
-                            } else {
-                                null
-                            }
                             compositingStrategy = CompositingStrategy.Auto
                         }
                         .padding(top = if (index == 0) 6.dp else 24.dp, bottom = 8.dp)
@@ -3267,27 +3226,6 @@ internal fun LyricsPanel(
                     }
                     (lineAlphaState.value * swell * edgeAlpha).coerceIn(0f, 1f)
                 }
-                val gapBlurEffect: (Float) -> RenderEffect? = { gapAlpha ->
-                    if (gapAlpha <= TOP_FADE_MIN_ALPHA) {
-                        null
-                    } else {
-                        val layoutInfo = listState.layoutInfo
-                        val item = layoutInfo.findVisibleItem(index)
-                        val headerBlur = if (item != null && headerBlurEndPx > headerBlurStartPx) {
-                            lyricHeaderZoneBlurDp(
-                                itemTopPx = (item.offset - layoutInfo.viewportStartOffset).toFloat(),
-                                itemSizePx = item.size.toFloat(),
-                                headerBlurEndPx = headerBlurEndPx,
-                                headerBlurStartPx = headerBlurStartPx,
-                                blurEnabled = blurEnabled,
-                                picking = picking,
-                            )
-                        } else {
-                            0f
-                        }
-                        blurCache.effectFor(headerBlur)
-                    }
-                }
                 Box(
                     contentAlignment = Alignment.CenterStart,
                     modifier = Modifier
@@ -3296,12 +3234,10 @@ internal fun LyricsPanel(
                         .lyricRowTopFadeMask(
                             index = index,
                             listState = listState,
-                            topMaskStartPx = topMaskStartPx,
                             topMaskEndPx = topMaskEndPx,
                             topFadePx = topEdgeFadePx,
                             bottomFadePx = bottomEdgeFadePx,
-                            topClearPx = effectiveTopClearPx,
-                            useHeaderCurve = hasHeaderOverlap,
+                            topClearPx = topEdgeClearPx,
                         )
                         .lyricRowBottomFadeMask(
                             index = index,
@@ -3329,18 +3265,12 @@ internal fun LyricsPanel(
                             scaleX = grow
                             scaleY = grow
                             transformOrigin = TransformOrigin(0f, 0.5f)
-                            val gapAlpha = gapVisualAlpha()
-                            val effect = gapBlurEffect(gapAlpha)
-                            alpha = if (effect != null) gapAlpha else 1f
-                            renderEffect = effect
-                            compositingStrategy = CompositingStrategy.Auto
                         }
                         .drawBehind {
                             // Read here rather than in composition: the fill
                             // moves every frame, and this way a break costs a
                             // redraw of three circles, not a recomposition.
-                            val gapAlpha = gapVisualAlpha()
-                            val dotLayerAlpha = if (gapBlurEffect(gapAlpha) != null) 1f else gapAlpha
+                            val dotLayerAlpha = gapVisualAlpha()
                             val span = (until - line.timeMs).coerceAtLeast(1L)
                             val through = gapFill.value.takeUnless { it == GAP_RUNNING }
                                 ?: ((clock.longValue - line.timeMs).toFloat() / span).coerceIn(0f, 1f)
@@ -3392,14 +3322,11 @@ internal fun LyricsPanel(
                     topEdgeFadePx = topEdgeFadePx,
                     bottomEdgeFadePx = bottomEdgeFadePx,
                     bottomEdgeFadePxProvider = bottomEdgeFadePxProvider,
-                    topEdgeClearPx = effectiveTopClearPx,
-                    topMaskStartPx = topMaskStartPx,
+                    topEdgeClearPx = topEdgeClearPx,
                     topMaskEndPx = topMaskEndPx,
-                    useHeaderCurve = hasHeaderOverlap,
                     bottomClearancePxProvider = bottomClearancePxProvider,
                     bottomControlsFadePx = bottomControlsFadePx,
-                    headerBlurStartPx = headerBlurStartPx,
-                    headerBlurEndPx = headerBlurEndPx,
+                    blurBrowsingState = blurBrowsingState,
                     maxStaggerPx = maxStaggerPx,
                     onSeekToLine = onSeekToLine,
                     onPickLine = onPickLine,
@@ -3442,13 +3369,10 @@ private fun LyricRowItem(
     bottomEdgeFadePx: Float,
     bottomEdgeFadePxProvider: () -> Float,
     topEdgeClearPx: Float,
-    topMaskStartPx: Float,
     topMaskEndPx: Float,
-    useHeaderCurve: Boolean,
     bottomClearancePxProvider: () -> Float,
     bottomControlsFadePx: Float,
-    headerBlurStartPx: Float,
-    headerBlurEndPx: Float,
+    blurBrowsingState: State<Boolean>,
     maxStaggerPx: Float,
     onSeekToLine: (Long) -> Unit,
     onPickLine: (Int) -> Unit,
@@ -3501,7 +3425,7 @@ private fun LyricRowItem(
                         offsetFromAnchor = offset,
                         isSynced = isSynced,
                         isActive = activeNow,
-                        browsing = browsing,
+                        browsing = blurBrowsingState.value,
                         blurEnabled = blurEnabled,
                     ),
                 ),
@@ -3515,6 +3439,7 @@ private fun LyricRowItem(
         focusLineState,
         activeRowsState,
         browsing,
+        blurBrowsingState,
         blurEnabled,
         centerFocus,
         alphaSettleMs,
@@ -3541,7 +3466,7 @@ private fun LyricRowItem(
                     offsetFromAnchor = offset,
                     isSynced = isSynced,
                     isActive = activeNow,
-                    browsing = browsing,
+                    browsing = blurBrowsingState.value,
                     blurEnabled = blurEnabled,
                 ),
             )
@@ -3602,31 +3527,17 @@ private fun LyricRowItem(
             )
         }
     }
-    val rowBlurEffect: (Float, Float) -> RenderEffect? = { staggerY, rowAlpha ->
+    val rowBlurEffect: (Float) -> RenderEffect? = { rowAlpha ->
         if (rowAlpha <= TOP_FADE_MIN_ALPHA) {
             null
         } else {
-            val layoutInfo = listState.layoutInfo
-            val item = layoutInfo.findVisibleItem(index)
-            val headerBlur = if (item != null && headerBlurEndPx > headerBlurStartPx) {
-                lyricHeaderZoneBlurDp(
-                    itemTopPx = (item.offset - layoutInfo.viewportStartOffset).toFloat() + staggerY,
-                    itemSizePx = item.size.toFloat(),
-                    headerBlurEndPx = headerBlurEndPx,
-                    headerBlurStartPx = headerBlurStartPx,
-                    blurEnabled = blurEnabled,
-                    picking = picking,
-                )
-            } else {
-                0f
-            }
-            blurCache.effectFor(maxOf(lookState.blurDp, headerBlur))
+            blurCache.effectFor(lookState.blurDp)
         }
     }
     val rowTextAlpha: () -> Float = {
         val staggerY = rowStaggerY()
         val rowAlpha = (lookState.alpha * rowVisualEdgeAlpha(staggerY)).coerceIn(0f, 1f)
-        val effect = rowBlurEffect(staggerY, rowAlpha)
+        val effect = rowBlurEffect(rowAlpha)
         if (picking || effect != null) 1f else rowAlpha
     }
     // No width held back for the swell any more: nothing draws past
@@ -3645,12 +3556,10 @@ private fun LyricRowItem(
         .lyricRowTopFadeMask(
             index = index,
             listState = listState,
-            topMaskStartPx = topMaskStartPx,
             topMaskEndPx = topMaskEndPx,
             topFadePx = topEdgeFadePx,
             bottomFadePx = bottomEdgeFadePx,
             topClearPx = topEdgeClearPx,
-            useHeaderCurve = useHeaderCurve,
             staggerYProvider = rowStaggerY,
         )
         .lyricRowBottomFadeMask(
@@ -3672,7 +3581,7 @@ private fun LyricRowItem(
             val staggerY = rowStaggerY()
             translationY = staggerY
             val rowAlpha = (lookState.alpha * rowVisualEdgeAlpha(staggerY)).coerceIn(0f, 1f)
-            val effect = rowBlurEffect(staggerY, rowAlpha)
+            val effect = rowBlurEffect(rowAlpha)
             val layerOwnsAlpha = picking || effect != null
             alpha = if (layerOwnsAlpha) rowAlpha else 1f
             renderEffect = effect

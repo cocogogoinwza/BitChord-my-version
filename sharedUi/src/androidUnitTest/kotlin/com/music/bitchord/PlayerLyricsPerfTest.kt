@@ -48,11 +48,11 @@ import com.music.bitchord.ui.player.lyricRowTargetScale
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
-import com.music.bitchord.ui.player.HEADER_OVERLAP_BLUR
-import com.music.bitchord.ui.player.LYRICS_HEADER_MASK_SPAN
-import com.music.bitchord.ui.player.LYRICS_HEADER_MASK_TOP_INSET
+import com.music.bitchord.ui.player.LYRIC_BLUR_MAX_DP
 import com.music.bitchord.ui.player.LYRIC_BLUR_MAX_STEPS
-import com.music.bitchord.ui.player.lyricHeaderZoneBlurDp
+import com.music.bitchord.ui.player.lyricBlurSuppressed
+import com.music.bitchord.ui.player.lyricFocusAnchorLine
+import com.music.bitchord.ui.player.lyricInactiveLineTargetBlurDp
 import com.music.bitchord.ui.player.lyricRowOffsetFromAnchor
 import kotlin.math.ceil
 import kotlinx.coroutines.CancellationException
@@ -327,7 +327,7 @@ class PlayerLyricsPerfTest {
     fun topClearEdgeAlphaFadesPastLinesBeforeMiniHeaderAndKeepsActiveCrisp() {
         assertEquals(72.dp, LYRICS_TOP_EDGE_FADE)
         assertEquals(24.dp, LYRICS_TOP_EDGE_CLEAR)
-        assertEquals(36.dp, LYRICS_TOP_MASK_HEIGHT)
+        assertEquals(28.dp, LYRICS_TOP_MASK_HEIGHT)
 
         val viewport = 1600f
         val topFade = LYRICS_TOP_EDGE_FADE.value
@@ -433,7 +433,9 @@ class PlayerLyricsPerfTest {
         assertEquals(1, lyricBlurStep(0.2f))
         assertEquals(5, lyricBlurStep(1.0f))
         assertEquals(10, lyricBlurStep(2.0f))
-        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(HEADER_OVERLAP_BLUR.value))
+        assertEquals(2.4f, LYRIC_BLUR_MAX_DP.value, 0.0001f)
+        assertEquals(12, LYRIC_BLUR_MAX_STEPS)
+        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(LYRIC_BLUR_MAX_DP.value))
         assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(10.0f))
         assertEquals(1.0f, lyricBlurDpForStep(5), 0.0001f)
 
@@ -507,89 +509,38 @@ class PlayerLyricsPerfTest {
     }
 
     @Test
-    fun headerOverlapMaskFadesAcross78dpAndSkipsRestingActiveRow() {
-        assertEquals(18.dp, LYRICS_HEADER_MASK_TOP_INSET)
-        assertEquals(78.dp, LYRICS_HEADER_MASK_SPAN)
-        assertEquals(46.dp, LYRICS_HEADER_FOCUS_TOP)
-
-        val viewport = 1600f
-        val topMaskStart = LYRICS_HEADER_MASK_TOP_INSET.value
-        val topMaskEnd = topMaskStart + LYRICS_HEADER_MASK_SPAN.value
-        val topFade = LYRICS_TOP_EDGE_FADE.value
-        val topClear = topMaskStart
-        val bottomFade = 64f
-        val glowRoom = 10f
-
-        // Resting active row at 96dp (46dp focusTop + 60dp headerOverlap - 10dp GLOW_ROOM) skips mask.
-        assertFalse(
-            isRowVisibleInTopFadeMask(96f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
-        )
-        // Rows passing behind the mini-header band engage the 78dp DstIn mask.
-        assertTrue(
-            isRowVisibleInTopFadeMask(35f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
-        )
-        assertTrue(
-            isRowVisibleInTopFadeMask(20f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
-        )
-        // Row completely above the 18dp top inset skips saveLayer.
-        assertFalse(
-            isRowVisibleInTopFadeMask(-50f, 61f, viewport, topMaskEnd, topFade, bottomFade, topClear, glowRoom, topMaskStart),
-        )
-    }
-
-    @Test
-    fun headerZoneBlurRampsSmoothlyAndRespectsToggleAndPicking() {
-        val start = LYRICS_HEADER_MASK_TOP_INSET.value
-        val end = start + LYRICS_HEADER_MASK_SPAN.value
-        val rowHeight = 61f
-
-        assertEquals(
-            0f,
-            lyricHeaderZoneBlurDp(100f, rowHeight, end, start, blurEnabled = true, picking = false),
-            0.0001f,
-        )
-        assertEquals(
-            0f,
-            lyricHeaderZoneBlurDp(20f, rowHeight, end, start, blurEnabled = false, picking = false),
-            0.0001f,
-        )
-        assertEquals(
-            0f,
-            lyricHeaderZoneBlurDp(20f, rowHeight, end, start, blurEnabled = true, picking = true),
-            0.0001f,
-        )
-        assertEquals(
-            0f,
-            lyricHeaderZoneBlurDp(20f, rowHeight, start, start, blurEnabled = true, picking = false),
-            0.0001f,
-        )
-
-        var previous = 0f
-        for (y in 96 downTo 18 step 4) {
-            val blur = lyricHeaderZoneBlurDp(y.toFloat(), rowHeight, end, start, blurEnabled = true, picking = false)
-            assertTrue("Expected non-decreasing header blur at y=$y: $blur < $previous", blur + 0.0001f >= previous)
-            previous = blur
-        }
-        assertEquals(
-            HEADER_OVERLAP_BLUR.value,
-            lyricHeaderZoneBlurDp(-40f, rowHeight, end, start, blurEnabled = true, picking = false),
-            0.0001f,
-        )
-    }
-
-    @Test
     fun inactiveLineBlurGraduatesWithDistanceAndClearsWhenActiveOrBrowsing() {
         assertEquals(0f, lyricInactiveLineTargetBlurDp(0, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
-        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = true, browsing = false, blurEnabled = true), 0.0001f)
-        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = false, browsing = true, blurEnabled = true), 0.0001f)
-        assertEquals(0f, lyricInactiveLineTargetBlurDp(2, isSynced = true, isActive = false, browsing = false, blurEnabled = false), 0.0001f)
-        val u1 = lyricInactiveLineTargetBlurDp(1, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
-        val u3 = lyricInactiveLineTargetBlurDp(3, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
-        val u6 = lyricInactiveLineTargetBlurDp(6, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
-        assertTrue("Expected upcoming blur to graduate: $u1 < $u3 < $u6", u1 > 0f && u1 < u3 && u3 < u6)
-        val p1 = lyricInactiveLineTargetBlurDp(-1, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
-        val p4 = lyricInactiveLineTargetBlurDp(-4, isSynced = true, isActive = false, browsing = false, blurEnabled = true)
-        assertTrue("Expected past blur to graduate: $p1 < $p4", p1 > 0f && p1 < p4)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(-2, isSynced = true, isActive = true, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(-2, isSynced = true, isActive = false, browsing = true, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(-2, isSynced = true, isActive = false, browsing = false, blurEnabled = false), 0.0001f)
+        // Upcoming lines stay crisp (0f blur); alpha falloff still carries hierarchy below.
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(1, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(3, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(0f, lyricInactiveLineTargetBlurDp(6, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        // Past lines match upstream v1.12 (7709344e) LINE_FALLOFF_BLUR = [0, 1.0, 1.0, 1.7, 2.4].dp.
+        assertEquals(1.0f, lyricInactiveLineTargetBlurDp(-1, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(1.0f, lyricInactiveLineTargetBlurDp(-2, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(1.7f, lyricInactiveLineTargetBlurDp(-3, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(2.4f, lyricInactiveLineTargetBlurDp(-4, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(2.4f, lyricInactiveLineTargetBlurDp(-9, isSynced = true, isActive = false, browsing = false, blurEnabled = true), 0.0001f)
+        assertEquals(LYRIC_BLUR_MAX_STEPS, lyricBlurStep(2.4f))
+    }
+
+    @Test
+    fun pausePreservesScrollAnchorAndPastLineBlurAfterScrollSettles() {
+        // When paused, anchor stays on scrollLine rather than jumping ahead via scrollLead.
+        assertEquals(3, lyricFocusAnchorLine(leadLine = 4, scrollLine = 3, isPlaying = false))
+        assertEquals(4, lyricFocusAnchorLine(leadLine = 4, scrollLine = 3, isPlaying = true))
+        assertEquals(3, lyricFocusAnchorLine(leadLine = -1, scrollLine = 3, isPlaying = true))
+
+        // While paused, past-line blur stays active once scrolling settles even if browsingByDrag is still true.
+        assertFalse(lyricBlurSuppressed(isPlaying = false, browsingByDrag = true, isScrollInProgress = false, picking = false))
+        assertTrue(lyricBlurSuppressed(isPlaying = false, browsingByDrag = false, isScrollInProgress = true, picking = false))
+        assertTrue(lyricBlurSuppressed(isPlaying = false, browsingByDrag = false, isScrollInProgress = false, picking = true))
+        // While playing, browsingByDrag still suppresses blur until auto-follow resumes.
+        assertTrue(lyricBlurSuppressed(isPlaying = true, browsingByDrag = true, isScrollInProgress = false, picking = false))
+        assertFalse(lyricBlurSuppressed(isPlaying = true, browsingByDrag = false, isScrollInProgress = false, picking = false))
     }
 
     @Test

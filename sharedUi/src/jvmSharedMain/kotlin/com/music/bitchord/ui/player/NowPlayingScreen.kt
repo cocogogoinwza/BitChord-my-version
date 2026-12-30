@@ -23,7 +23,6 @@ import androidx.compose.animation.core.snap
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import androidx.compose.animation.core.AnimationVector1D
-import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.CubicBezierEasing
@@ -108,7 +107,6 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -130,7 +128,6 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -188,7 +185,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.HazeProgressive
 import com.music.bitchord.ui.components.optimizedHazeEffect
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.hazeSource
@@ -248,16 +244,6 @@ internal const val SEEK_SETTLE_TIMEOUT_MS = 4_000L
 
 private val THUMB_SIZE = 54.dp
 private val HEADER_HEIGHT = 60.dp
-private val MINI_HEADER_VEIL_TAIL = 32.dp
-private val MINI_HEADER_VEIL_FADE_BAND = 48.dp
-private val MINI_HEADER_FOOT_MASK_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
-    val t = i / FADE_CURVE_STOPS.toFloat()
-    t to Color.Black.copy(alpha = 1f - smootherStep(t))
-}
-private val MINI_HEADER_FALLBACK_SCRIM_STOPS: Array<Pair<Float, Color>> = Array(FADE_CURVE_STOPS + 1) { i ->
-    val t = i / FADE_CURVE_STOPS.toFloat()
-    t to Color.Black.copy(alpha = 0.28f * (1f - smootherStep(t)))
-}
 private val ART_TITLE_GAP = 20.dp
 
 /** How much lower the sleeve's foot (stats, Best Part) sits over full-screen art than on the card. */
@@ -3050,9 +3036,7 @@ fun NowPlayingScreen(
                 val portraitPlayerHazeActive = !frostOff && (
                     !(lyricsOpen || queueOpen) || !collapseDone || overlayOpen.value || mixing
                 )
-                val portraitQueueHazeActive = !frostOff && (
-                    queueOpen || queueDragging || lyricPicker.picking || (lyricsOpen && collapseDone)
-                )
+                val portraitQueueHazeActive = !frostOff && (queueOpen || queueDragging || lyricPicker.picking)
                 // One layer for all three, recorded for a shared lyrics card.
                 //
                 // And a source of the player's frost, under the sleeve and the
@@ -4655,6 +4639,7 @@ fun NowPlayingScreen(
                                     reduceMotion = lyricsTranslation.reduceMotion,
                                     modifier = Modifier
                                         .fillMaxSize()
+                                        .padding(top = HEADER_HEIGHT)
                                         .zIndex(-1f)
                                         // Keep the prepared list measured but completely
                                         // outside hit-testing/drawing until it is needed.
@@ -4691,98 +4676,8 @@ fun NowPlayingScreen(
                                         picked = lyricPicker.picks,
                                         onPickLine = lyricPicker.pick,
                                         onTogglePick = lyricPicker.toggle,
-                                        headerOverlap = HEADER_HEIGHT,
                                         bottomClearanceFraction = { if (!lyricPicker.picking) translateFade else 0f },
                                         modifier = Modifier.fillMaxSize(),
-                                    )
-                                }
-                                if (lyricsPanelVisible) {
-                                    val topBleed = statusBarTop + topStrip + ART_BOX_TOP_PAD
-                                    val veilHeight = topBleed + HEADER_HEIGHT + MINI_HEADER_VEIL_TAIL
-                                    // Frosted translucent mini-header veil sitting above lyrics (-1f)
-                                    // and below handle/artwork (1f) / card slot (1.5f) / title & buttons (2f).
-                                    // Progressive blur + DstIn foot fade eliminate any hard rectangular bottom
-                                    // edge from the third-resolution Haze strip on API 31+ without wrapping the LazyColumn.
-                                    Box(
-                                        modifier = Modifier
-                                            .zIndex(0.5f)
-                                            .offset { IntOffset(0, -topBleed.roundToPx()) }
-                                            .fillMaxWidth()
-                                            .bleedHorizontally(PLAYER_GUTTER)
-                                            .height(veilHeight)
-                                            .then(
-                                                if (renderEffectBlurSupported && !frostOff) {
-                                                    Modifier
-                                                        .graphicsLayer {
-                                                            compositingStrategy = CompositingStrategy.Offscreen
-                                                        }
-                                                        .drawWithCache {
-                                                            val fadeStart = (size.height - MINI_HEADER_VEIL_FADE_BAND.toPx())
-                                                                .coerceAtLeast(0f)
-                                                            val footMask = Brush.verticalGradient(
-                                                                *MINI_HEADER_FOOT_MASK_STOPS,
-                                                                startY = fadeStart,
-                                                                endY = size.height,
-                                                            )
-                                                            onDrawWithContent {
-                                                                drawContent()
-                                                                drawRect(
-                                                                    brush = footMask,
-                                                                    blendMode = BlendMode.DstIn,
-                                                                )
-                                                            }
-                                                        }
-                                                        .optimizedHazeEffect(
-                                                            state = queueHaze,
-                                                            style = HazeStyle(
-                                                                backgroundColor = Color.Transparent,
-                                                                tints = emptyList(),
-                                                                blurRadius = 8.dp,
-                                                                noiseFactor = 0f,
-                                                                fallbackTint = HazeTint(Color.Transparent),
-                                                            ),
-                                                        ) {
-                                                            inputScale = HazeInputScale.Fixed(0.33f)
-                                                            canDrawArea = { true }
-                                                            progressive = HazeProgressive.verticalGradient(
-                                                                easing = EaseInOut,
-                                                                startIntensity = 1f,
-                                                                endIntensity = 0f,
-                                                            )
-                                                        }
-                                                        .background(Color.Black.copy(alpha = 0.26f))
-                                                } else {
-                                                    Modifier.drawWithCache {
-                                                        val fadeStart = (size.height - MINI_HEADER_VEIL_FADE_BAND.toPx())
-                                                            .coerceAtLeast(0f)
-                                                        val scrim = Brush.verticalGradient(
-                                                            *MINI_HEADER_FALLBACK_SCRIM_STOPS,
-                                                            startY = fadeStart,
-                                                            endY = size.height,
-                                                        )
-                                                        onDrawBehind {
-                                                            drawRect(brush = scrim)
-                                                        }
-                                                    }
-                                                },
-                                            ),
-                                    )
-                                    // Claims sibling hit-testing over the mini-header band so tapping or
-                                    // dragging empty header whitespace cannot scroll the lyrics list or seek
-                                    // a faded row, while leaving events unconsumed so header controls
-                                    // (zIndex 2f) and the sheet's downward dismiss drag work unchanged.
-                                    Box(
-                                        modifier = Modifier
-                                            .zIndex(0.6f)
-                                            .fillMaxWidth()
-                                            .height(HEADER_HEIGHT)
-                                            .pointerInput(Unit) {
-                                                awaitPointerEventScope {
-                                                    while (true) {
-                                                        awaitPointerEvent(PointerEventPass.Final)
-                                                    }
-                                                }
-                                            },
                                     )
                                 }
 
