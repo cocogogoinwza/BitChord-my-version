@@ -1147,7 +1147,6 @@ private fun rememberLyricClock(
     isPlaying: Boolean,
     active: Boolean = true,
     deadlineSchedule: LyricDeadlineSchedule? = null,
-    logTag: String = "",
 ): MutableLongState {
     val clock = remember(trackKey) {
         mutableLongStateOf(Snapshot.withoutReadObservation { playhead.positionMs })
@@ -1159,14 +1158,8 @@ private fun rememberLyricClock(
     val foreground = rememberIsForeground()
     LaunchedEffect(engine, playhead, isPlaying, active, foreground) {
         snapshotFlow { playhead.reading(isPlaying) }.collect { reading ->
-            val out = engine.observe(reading, nanosToMs(System.nanoTime()), active && foreground)
-            if (out != null) {
-                clock.longValue = out
-            }
-            if (logTag.isNotEmpty() && LyricSyncLogger.isEnabled() && active && foreground && (!reading.isPlaying || out != null)) {
-                LyricSyncLogger.log(
-                    "OBS tag=$logTag play=${reading.isPlaying} pos=${reading.positionMs} disc=${reading.discontinuity} out=$out act=$active fg=$foreground"
-                )
+            engine.observe(reading, nanosToMs(System.nanoTime()), active && foreground)?.let {
+                clock.longValue = it
             }
         }
     }
@@ -1184,58 +1177,22 @@ private fun rememberLyricClock(
     // reading instead, every reading restarted it, and each restart spent a
     // frame waiting for its first frame time — a hitch twice a second.
     LaunchedEffect(engine, playhead, isPlaying, active, foreground, deadlineSchedule) {
-        if (!isPlaying || !active || !foreground) {
-            if (logTag.isNotEmpty() && LyricSyncLogger.isEnabled() && (active || foreground)) {
-                LyricSyncLogger.log("LOOP_STOP tag=$logTag play=$isPlaying act=$active fg=$foreground")
-                if (!isPlaying || !foreground) LyricSyncLogger.flushNow()
-            }
-            return@LaunchedEffect
-        }
+        if (!isPlaying || !active || !foreground) return@LaunchedEffect
         engine.restart()
         if (deadlineSchedule == null) {
-            if (logTag.isNotEmpty() && LyricSyncLogger.isEnabled()) {
-                LyricSyncLogger.markSession("CLOCK_START", trackKey.toString(), "tag=$logTag deadline=null")
-            }
             var lastClockNanos = Long.MIN_VALUE
-            var prevNowMs = Double.NaN
-            var prevDisp = Long.MIN_VALUE
-            var lastLogNanos = 0L
             while (true) {
                 withFrameNanos { frameNanos ->
                     // Readings are stamped on the System.nanoTime clock. The frame
                     // time is that clock too wherever it is a vsync stamp, and is
                     // preferred for being evenly spaced; anywhere it is not, the
                     // two are seconds apart and the real clock is used instead.
-                    val sysNanos = System.nanoTime()
-                    val now = monotonicFrameClockNanos(frameNanos, sysNanos, lastClockNanos)
+                    val now = monotonicFrameClockNanos(frameNanos, System.nanoTime(), lastClockNanos)
                     lastClockNanos = now
-                    val nowMs = nanosToMs(now)
-                    val reading = playhead.reading(isPlaying)
-                    val disp = engine.frame(nowMs, reading)
-                    clock.longValue = disp
-                    if (logTag.isNotEmpty() && LyricSyncLogger.isEnabled()) {
-                        val dtMs = if (prevNowMs.isNaN()) 0.0 else nowMs - prevNowMs
-                        val dDisp = if (prevDisp == Long.MIN_VALUE) 0L else disp - prevDisp
-                        val anomaly = (prevDisp != Long.MIN_VALUE && (dtMs > 50.0 || dDisp <= 0L || abs(dDisp - dtMs) > 20.0)) ||
-                            !reading.isPlaying ||
-                            engine.isGliding
-                        if (anomaly || (sysNanos - lastLogNanos) >= 150_000_000L) {
-                            lastLogNanos = sysNanos
-                            val ageMs = if (reading.sampledAtMs.isNaN()) -1L else (nowMs - reading.sampledAtMs).toLong()
-                            val rate100 = (engine.currentRate * 100.0).roundToInt()
-                            LyricSyncLogger.log(
-                                "FRAME dt=${dtMs.roundToInt()} disp=$disp dDisp=$dDisp rep=${reading.positionMs} age=$ageMs play=${reading.isPlaying} rate=${rate100 / 100}.${abs(rate100 % 100).toString().padStart(2, '0')} glide=${engine.isGliding} disc=${reading.discontinuity} act=$active fg=$foreground"
-                            )
-                        }
-                        prevNowMs = nowMs
-                        prevDisp = disp
-                    }
+                    clock.longValue = engine.frame(nanosToMs(now), playhead.reading(isPlaying))
                 }
             }
         } else {
-            if (logTag.isNotEmpty() && LyricSyncLogger.isEnabled()) {
-                LyricSyncLogger.markSession("CLOCK_START", trackKey.toString(), "tag=$logTag deadline=${deadlineSchedule.deadlinesMs.size}")
-            }
             var firstSample = true
             var lastPublishedDiscontinuity = Long.MIN_VALUE
             var lastBucket = Int.MIN_VALUE
@@ -1521,12 +1478,6 @@ private class LyricGlowCache {
     }
 }
 
-private class DrawLogState {
-    var lastNanos: Long = 0L
-    var lastPos: Long = Long.MIN_VALUE
-    var lastRev: Float = Float.NaN
-}
-
 @Composable
 private fun SweptLyricLine(
     line: LyricLine,
@@ -1560,7 +1511,6 @@ private fun SweptLyricLine(
     // there is only ever one letter in hand. Held here rather than allocated
     // per frame.
     val growth = remember { CharGrowth() }
-    val drawLog = remember(line) { DrawLogState() }
 
     // Where this line is in its own animation — not started, moving, or done —
     // which changes three times a line rather than sixty times a second. The
@@ -1686,33 +1636,6 @@ private fun SweptLyricLine(
                 val measured = layout
                 val needsFeather = feather && position < line.endMs
                 val shouldLift = rise && line.words.isNotEmpty() && line.isLifted(position)
-                if (feather && glowRoom > 0.dp && LyricSyncLogger.isEnabled()) {
-                    val sysNanos = System.nanoTime()
-                    val rev = line.revealedChars(position)
-                    val lCount = measured?.lineCount ?: -1
-                    val l0EndVis = if (measured != null && lCount > 0) measured.getLineEnd(0, visibleEnd = true) else -1
-                    val l0EndAll = if (measured != null && lCount > 0) measured.getLineEnd(0, visibleEnd = false) else -1
-                    val l1Start = if (measured != null && lCount > 1) measured.getLineStart(1) else -1
-                    val stalled = position < line.endMs &&
-                        drawLog.lastPos != Long.MIN_VALUE &&
-                        (position - drawLog.lastPos) >= 120L &&
-                        !drawLog.lastRev.isNaN() &&
-                        abs(rev - drawLog.lastRev) < 0.05f
-                    val wrapCross = l0EndAll > 0 &&
-                        !drawLog.lastRev.isNaN() &&
-                        drawLog.lastRev < l0EndAll &&
-                        rev >= l0EndAll
-                    if (stalled || wrapCross || (sysNanos - drawLog.lastNanos) >= 150_000_000L) {
-                        drawLog.lastNanos = sysNanos
-                        drawLog.lastPos = position
-                        drawLog.lastRev = rev
-                        val rev10 = (rev * 10f).roundToInt()
-                        val snippet = line.text.take(22).replace('\n', ' ')
-                        LyricSyncLogger.log(
-                            "DRAW line=\"$snippet\" pos=$position t0=${line.timeMs} end=${line.endMs} rev=${rev10 / 10}.${abs(rev10 % 10)}/${line.text.length} lines=$lCount l0=$l0EndVis/$l0EndAll l1=$l1Start fth=$needsFeather lift=$shouldLift ph=${phase.value}${if (stalled) " STALLED" else ""}"
-                        )
-                    }
-                }
                 if (!needsFeather) {
                     if (shouldLift && measured != null) {
                         riseWith(
@@ -2880,7 +2803,6 @@ internal fun LyricsPanel(
         isPlaying = isPlaying,
         active = active && isSynced,
         deadlineSchedule = deadlineSchedule,
-        logTag = "PANEL",
     )
     val subReveal = rememberSubLyricsReveal(subLines, trackKey)
 

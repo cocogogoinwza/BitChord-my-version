@@ -72,6 +72,7 @@ internal class LyricClock(startMs: Long) {
     // The newest reading believed: where the song was, and when.
     private var anchorAtMs = Double.NaN
     private var anchorMs = 0.0
+    private var lastRawMs = Long.MIN_VALUE
 
     /** The playback rate, learned from how far the song moves between readings. */
     private var rate = 1.0
@@ -101,6 +102,7 @@ internal class LyricClock(startMs: Long) {
      */
     fun restart() {
         lastNowMs = Double.NaN
+        lastRawMs = Long.MIN_VALUE
         jumpPending = false
         glideStartMs = Double.NaN
         clearSuspect()
@@ -180,7 +182,7 @@ internal class LyricClock(startMs: Long) {
                 sampledAtMs.isNaN() || sampledAtMs <= heldAtMs -> nowMs
                 else -> minOf(sampledAtMs, nowMs)
             }
-            anchor(takenAt, reportedMs)
+            anchor(takenAt, reportedMs.toDouble(), continues = false, rawPositionMs = reportedMs)
             val target = targetAt(nowMs)
             // A newer resume estimate can be behind the stopped position without a seek. Keep the
             // held display for this handoff; subsequent frames steer towards the new anchor using
@@ -219,14 +221,29 @@ internal class LyricClock(startMs: Long) {
             // The reading the jump was announced with: where the song landed.
             jumpPending = false
             clearSuspect()
-            anchor(takenAt, reportedMs)
+            anchor(takenAt, reportedMs.toDouble(), continues = false, rawPositionMs = reportedMs)
             jumpTo(nowMs)
             return
         }
         val elapsed = takenAt - anchorAtMs
-        if (abs(reportedMs - (anchorMs + elapsed * rate)) <= tolerance(elapsed)) {
+        if (reportedMs == lastRawMs && elapsed > 0.0 && elapsed <= MAX_HISTORY_GAP_MS) {
+            return
+        }
+        val expected = anchorMs + elapsed * rate
+        val delta = reportedMs - expected
+        if (abs(delta) <= tolerance(elapsed)) {
             clearSuspect()
-            anchor(takenAt, reportedMs, continues = true)
+            // Stepped audio clocks can report a fresh timestamp on a reading that is
+            // 300–520 ms stale between wakeups. Follow ahead readings immediately (and
+            // follow exact targets while gliding so seek/catch-up glides keep exact
+            // timing), but damp backward lag pull so transient step lag doesn't slam
+            // the brakes on every line.
+            val effectiveMs = if (delta >= 0.0 || !glideStartMs.isNaN()) {
+                reportedMs.toDouble()
+            } else {
+                expected + delta * LAG_ANCHOR_PULL
+            }
+            anchor(takenAt, effectiveMs, continues = true, rawPositionMs = reportedMs)
             return
         }
         // Off with nothing announced. One reading like that is a bad reading;
@@ -244,11 +261,11 @@ internal class LyricClock(startMs: Long) {
             val firstAt = suspectAtMs
             val first = suspectMs
             clearSuspect()
-            anchor(firstAt, first)
-            anchor(takenAt, reportedMs, continues = true)
+            anchor(firstAt, first.toDouble(), continues = false, rawPositionMs = first)
+            anchor(takenAt, reportedMs.toDouble(), continues = true, rawPositionMs = reportedMs)
         } else if (rejections > MAX_REJECTIONS) {
             clearSuspect()
-            anchor(takenAt, reportedMs)
+            anchor(takenAt, reportedMs.toDouble(), continues = false, rawPositionMs = reportedMs)
             // From here [advance] closes the gap: ahead of the words it glides
             // forward; behind them it slows down — still never backwards.
         } else {
@@ -269,13 +286,41 @@ internal class LyricClock(startMs: Long) {
      * Believes a reading. [continues] says it carries on from the one before —
      * the song has not jumped between them — so the two can measure the rate.
      */
-    private fun anchor(atMs: Double, positionMs: Long, continues: Boolean = false) {
+    private fun anchor(
+        atMs: Double,
+        positionMs: Double,
+        continues: Boolean = false,
+        rawPositionMs: Long = positionMs.toLong(),
+    ) {
         anchorAtMs = atMs
-        anchorMs = positionMs.toDouble()
+        anchorMs = positionMs
+        lastRawMs = rawPositionMs
         if (!continues) {
             historySize = 0
             rate = 1.0
             rateSettled = false
+        } else if (historySize > 0) {
+            val stepSpan = atMs - historyAt[historySize - 1]
+            val stepDelta = rawPositionMs - historyMs[historySize - 1]
+            when {
+                stepSpan > MAX_HISTORY_GAP_MS &&
+                    (stepDelta <= 0.0 || stepDelta / stepSpan < PRIMING_GAP_MIN_RATE) -> {
+                    // Multi-second priming recovery: drop stale pre-priming anchor and
+                    // snap the target directly onto real audio playback.
+                    historySize = 0
+                    anchorMs = rawPositionMs.toDouble()
+                }
+                stepDelta < 0.0 -> {
+                    // Accepted backward baseline shift: restart rate history from here
+                    // so the step down does not poison subsequent rate measurements.
+                    historySize = 0
+                }
+                stepDelta == 0.0 || (stepSpan >= 200.0 && stepDelta / stepSpan < MIN_RATE) -> {
+                    // Unchanged duplicate or priming twitch: keep current anchor without
+                    // polluting rate history.
+                    return
+                }
+            }
         }
         if (historySize == HISTORY) {
             historyAt.copyInto(historyAt, 0, 1, HISTORY)
@@ -283,44 +328,85 @@ internal class LyricClock(startMs: Long) {
             historySize--
         }
         historyAt[historySize] = atMs
-        historyMs[historySize] = anchorMs
+        historyMs[historySize] = rawPositionMs.toDouble()
         historySize++
         learnRate()
     }
 
     /**
-     * The rate, measured from the oldest reading within [RATE_WINDOW_MS] to the
-     * newest. Measured between neighbours half a second apart, a few
+     * The rate, measured across readings within [RATE_WINDOW_MS] via OLS linear
+     * regression. Measured between neighbours half a second apart, a few
      * milliseconds of the player's own jitter was a few percent of rate, and
-     * smoothing that away took long enough that a song at 1.5x had drifted a
-     * third of a second before the clock agreed. Across seconds, the same jitter
-     * is a fraction of a percent; and a rate that is really changing — Automix
-     * easing a tempo back — is still followed within the window.
+     * stepped 1.0–1.5 s updates swung wildly from endpoint noise. Regression
+     * averages jitter out across the window while still following real speed
+     * changes and Automix tempo eases.
      */
     private fun learnRate() {
         val newest = historySize - 1
         if (newest < 1) return
         var oldest = 0
         while (oldest < newest && historyAt[newest] - historyAt[oldest] > RATE_WINDOW_MS) oldest++
+        val count = newest - oldest + 1
         val span = historyAt[newest] - historyAt[oldest]
-        if (span >= MIN_RATE_SPAN_MS) {
-            val deltaMs = historyMs[newest] - historyMs[oldest]
-            if (deltaMs <= 0.0) return
-            rate = (deltaMs / span).coerceIn(MIN_RATE, MAX_RATE)
-            rateSettled = true
+        val avgInterval = if (count > 1) span / (count - 1) else span
+        if (count >= 3 && span >= MIN_RATE_SPAN_MS) {
+            val t0 = historyAt[oldest]
+            val y0 = historyMs[oldest]
+            var sumT = 0.0
+            var sumY = 0.0
+            for (i in oldest..newest) {
+                sumT += historyAt[i] - t0
+                sumY += historyMs[i] - y0
+            }
+            val meanT = sumT / count
+            val meanY = sumY / count
+            var cov = 0.0
+            var varT = 0.0
+            for (i in oldest..newest) {
+                val dt = (historyAt[i] - t0) - meanT
+                val dy = (historyMs[i] - y0) - meanY
+                cov += dt * dy
+                varT += dt * dt
+            }
+            if (varT <= 0.0) return
+            val slope = cov / varT
+            // Reject impossible rates as noise rather than clamping them to MIN_RATE/MAX_RATE.
+            if (slope < MIN_RATE || slope > MAX_RATE) return
+            var maxResidual = 0.0
+            for (i in oldest..newest) {
+                val dt = (historyAt[i] - t0) - meanT
+                val dy = (historyMs[i] - y0) - meanY
+                val residual = abs(dy - slope * dt)
+                if (residual > maxResidual) maxResidual = residual
+            }
+            val stepped = avgInterval >= STEPPED_INTERVAL_MS || maxResidual > STEPPED_RESIDUAL_MS
+            if (stepped && (span < STEPPED_MIN_RATE_SPAN_MS || count < STEPPED_MIN_SAMPLES)) return
+            if (rateSettled) {
+                val alpha = if (stepped) STEPPED_RATE_SMOOTHING else RATE_SMOOTHING
+                rate += (slope - rate) * alpha
+            } else if (stepped) {
+                rate += (slope - rate) * STEPPED_RATE_SMOOTHING
+                rateSettled = true
+            } else {
+                rate = slope
+                rateSettled = true
+            }
             return
         }
-        // Not enough of a stretch yet: a rough step from the nearest pair at
-        // least [MIN_PAIR_SPAN_MS] apart, so the first second of a song at 1.5x
-        // is not spent believing it is at 1x even under fast polling.
-        var prev = newest - 1
-        while (prev > 0 && historyAt[newest] - historyAt[prev] < MIN_PAIR_SPAN_MS) prev--
-        val pairSpan = historyAt[newest] - historyAt[prev]
-        val pairDelta = historyMs[newest] - historyMs[prev]
-        if (!rateSettled && pairSpan >= MIN_PAIR_SPAN_MS && pairDelta > 0.0) {
-            val measured = (pairDelta / pairSpan)
-                .coerceIn(MIN_RATE, MAX_RATE)
-            rate += (measured - rate) * PAIR_LEARNING
+        // Before the main window fills on a smooth stream, take a damped pair step once
+        // at least 3 samples exist; skip on stepped streams so a single wake step after
+        // resume cannot spike the rate.
+        if (!rateSettled && newest >= 2 && avgInterval < STEPPED_INTERVAL_MS) {
+            var prev = newest - 1
+            while (prev > 0 && historyAt[newest] - historyAt[prev] < MIN_PAIR_SPAN_MS) prev--
+            val pairSpan = historyAt[newest] - historyAt[prev]
+            val pairDelta = historyMs[newest] - historyMs[prev]
+            if (pairSpan >= MIN_PAIR_SPAN_MS && pairDelta > 0.0) {
+                val measured = pairDelta / pairSpan
+                if (measured in MIN_RATE..MAX_RATE) {
+                    rate += (measured - rate) * PAIR_LEARNING
+                }
+            }
         }
     }
 
@@ -414,31 +500,50 @@ private const val MAX_REJECTIONS = 2
  * [RATE_WINDOW_MS] apart: closer, the player's own jitter is most of what the
  * measurement says; further, a real change of rate is followed too late.
  */
-private const val MIN_RATE_SPAN_MS = 900.0
-private const val RATE_WINDOW_MS = 4_000.0
+private const val MIN_RATE_SPAN_MS = 1_200.0
+private const val RATE_WINDOW_MS = 8_000.0
 private const val HISTORY = 64
 
 /** Before then, a rough step from each pair at least this far apart. */
-private const val MIN_PAIR_SPAN_MS = 300.0
-private const val PAIR_LEARNING = 0.5
+private const val MIN_PAIR_SPAN_MS = 350.0
+private const val PAIR_LEARNING = 0.35
 
 /** Playback rates the clock is allowed to conclude; a measurement outside these is noise. */
-private const val MIN_RATE = 0.25
+private const val MIN_RATE = 0.40
 private const val MAX_RATE = 4.0
+
+/** Maximum wall gap over which unchanged duplicates are ignored and priming anchors stay linked. */
+private const val MAX_HISTORY_GAP_MS = 1_800.0
+
+/** Minimum average speed across a gap longer than [MAX_HISTORY_GAP_MS] before dropping priming history. */
+private const val PRIMING_GAP_MIN_RATE = 0.70
+
+/** Thresholds for classifying a reading stream as stepped (e.g. Media3 1.11 1.0–1.5 s wakeups). */
+private const val STEPPED_INTERVAL_MS = 750.0
+private const val STEPPED_RESIDUAL_MS = 80.0
+private const val STEPPED_MIN_RATE_SPAN_MS = 4_500.0
+private const val STEPPED_MIN_SAMPLES = 5
+
+/** Smoothing factors applied to learned regression slopes on smooth vs stepped streams. */
+private const val RATE_SMOOTHING = 0.25
+private const val STEPPED_RATE_SMOOTHING = 0.15
+
+/** Fraction of a backward in-tolerance delta folded into the anchor when not gliding. */
+private const val LAG_ANCHOR_PULL = 0.25
 
 /**
  * The gap closes with a time constant of [CORRECTION_MS] — 60 ms behind runs
  * about 10 % fast — capped at [MAX_SLEW] faster and [MAX_SLOW] slower. A
  * sweep's speed changes far more than that from one word to the next, so the
- * correction never reads as anything; and at half speed at the slowest, the
- * words never read as stopped.
+ * correction never reads as anything; and at three-quarter speed at the
+ * slowest, the words never read as stopped or sluggish.
  */
 private const val CORRECTION_MS = 600.0
 private const val MAX_SLEW = 0.25
-private const val MAX_SLOW = 0.5
+private const val MAX_SLOW = 0.25
 
 /** Behind by this much, the words catch up over [GLIDE_MS] rather than by running fast. */
-private const val GLIDE_FROM_MS = 300.0
+private const val GLIDE_FROM_MS = 500.0
 
 /** am-lyrics eases its rewinds over 260 ms with the same smoothstep. */
 private const val GLIDE_MS = 260.0

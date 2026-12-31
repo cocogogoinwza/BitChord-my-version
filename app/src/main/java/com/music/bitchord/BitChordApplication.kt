@@ -72,7 +72,6 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()
         PlayerPlatform.install(AndroidPlayerHost(this))
-        com.music.bitchord.playback.AndroidLyricSyncWriter.install(this)
         com.music.bitchord.ui.screens.SpeedDialSetting.enabled = AppSettings.homeSpeedDial
         com.music.bitchord.ui.AppUi.install(com.music.bitchord.ui.AndroidAppUiHost)
         // BitChord Connect: the desktop app on the same network finds this

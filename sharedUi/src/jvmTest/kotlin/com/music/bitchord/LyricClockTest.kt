@@ -597,4 +597,141 @@ class LyricClockTest {
         val t4 = monotonicFrameClockNanos(frameNanos = base + 932_000_000L, systemNanos = base + 936_000_000L, lastNanos = t3)
         assertEquals(base + 932_000_000L, t4)
     }
+
+    @Test fun primingTwitchDoesNotPoisonRateToMinimum() {
+        val polls = listOf(
+            0.0 to 23L,
+            500.0 to 23L,
+            1_000.0 to 31L,
+            1_500.0 to 44L,
+            2_155.0 to 59L,
+            2_655.0 to 1_234L,
+            3_155.0 to 1_234L,
+            3_655.0 to 2_313L,
+            4_155.0 to 2_313L,
+            4_655.0 to 3_400L,
+            5_155.0 to 3_400L,
+            5_655.0 to 4_450L,
+            6_155.0 to 4_450L,
+            6_655.0 to 5_500L,
+            7_155.0 to 5_500L,
+            7_655.0 to 6_550L,
+            8_155.0 to 6_550L,
+            8_655.0 to 7_600L,
+        )
+        val clock = LyricClock(23L)
+        var pollIndex = 0
+        var reported = 23L
+        var sampledAt = 0.0
+        var now = 0.0
+        var previous = Long.MIN_VALUE
+        while (now <= 9_000.0) {
+            while (pollIndex < polls.size && polls[pollIndex].first <= now) {
+                sampledAt = polls[pollIndex].first
+                reported = polls[pollIndex].second
+                pollIndex++
+            }
+            val shown = clock.frame(now, reported, sampledAt, discontinuity = 0L)
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            assertTrue("rate poisoned during priming at $now: ${clock.currentRate}", clock.currentRate >= 0.90)
+            previous = shown
+            now += frameMs
+        }
+        assertTrue("did not track playback after priming: $previous", abs(previous - 7_945L) < 100L)
+    }
+
+    @Test fun resumeStaleDuplicateDoesNotSpikeAndCollapseRate() {
+        val polls = listOf(
+            0.0 to 23_975L,
+            582.0 to 24_656L,
+            1_082.0 to 24_656L,
+            1_582.0 to 25_566L,
+            2_082.0 to 25_566L,
+            2_582.0 to 26_687L,
+            3_082.0 to 26_687L,
+            3_582.0 to 27_700L,
+            4_082.0 to 27_700L,
+            4_582.0 to 28_750L,
+        )
+        val clock = LyricClock(23_975L)
+        clock.hold(23_975L, 0.0, discontinuity = 5L)
+        clock.restart()
+        var pollIndex = 0
+        var reported = 23_975L
+        var sampledAt = 0.0
+        var now = 0.0
+        var previous = Long.MIN_VALUE
+        val times = ArrayList<Double>()
+        val shownList = ArrayList<Long>()
+        while (now <= 5_000.0) {
+            while (pollIndex < polls.size && polls[pollIndex].first <= now) {
+                sampledAt = polls[pollIndex].first
+                reported = polls[pollIndex].second
+                pollIndex++
+            }
+            val shown = clock.frame(now, reported, sampledAt, discontinuity = 5L)
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            assertTrue("rate unstable after resume at $now: ${clock.currentRate}", clock.currentRate in 0.90..1.10)
+            times += now
+            shownList += shown
+            if (shownList.size > 15) {
+                val elapsed = now - times[times.size - 16]
+                val speed = (shown - shownList[shownList.size - 16]) / elapsed
+                assertTrue("resume speed dipped/spiked at $now: $speed", speed in 0.72..1.30)
+            }
+            previous = shown
+            now += frameMs
+        }
+    }
+
+    @Test fun steppedPlaybackReadingsStayNearUnitRateWithoutHardBraking() {
+        val random = Random(107)
+        val startMs = 26_000L
+        val clock = LyricClock(startMs)
+        val wakes = ArrayList<Pair<Double, Long>>()
+        var wakeAt = 0.0
+        wakes += 0.0 to startMs
+        while (wakeAt < 40_000.0) {
+            wakeAt += 950.0 + random.nextDouble() * 500.0
+            wakes += wakeAt to (startMs + wakeAt.toLong())
+        }
+        var wakeIndex = 0
+        var currentLive = startMs
+        var reported = startMs
+        var sampledAt = 0.0
+        var nextPoll = 0.0
+        var now = 0.0
+        var previous = Long.MIN_VALUE
+        val times = ArrayList<Double>()
+        val shownList = ArrayList<Long>()
+        while (now <= 35_000.0) {
+            while (wakeIndex + 1 < wakes.size && wakes[wakeIndex + 1].first <= now) {
+                wakeIndex++
+                currentLive = wakes[wakeIndex].second
+            }
+            while (nextPoll <= now) {
+                val twitch = if (nextPoll > 0.0 && random.nextDouble() < 0.25) {
+                    minOf(currentLive + random.nextInt(5, 111), startMs + nextPoll.toLong())
+                } else {
+                    currentLive
+                }
+                reported = twitch
+                sampledAt = nextPoll
+                nextPoll += 500.0
+            }
+            val shown = clock.frame(now, reported, sampledAt, discontinuity = 0L)
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            assertTrue("rate drifted under stepped polling at $now: ${clock.currentRate}", clock.currentRate in 0.93..1.07)
+            assertTrue("unexpected catch-up glide at $now", !clock.isGliding)
+            times += now
+            shownList += shown
+            if (shownList.size > 15) {
+                val elapsed = now - times[times.size - 16]
+                val speed = (shown - shownList[shownList.size - 16]) / elapsed
+                assertTrue("speed dipped/spiked under stepped polling at $now: $speed", speed in 0.70..1.35)
+            }
+            previous = shown
+            now += frameMs
+        }
+    }
 }

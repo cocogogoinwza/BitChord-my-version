@@ -12,7 +12,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -39,7 +38,6 @@ import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.download.Downloads
-import com.music.bitchord.ui.player.LyricSyncLogger
 import com.music.bitchord.ui.rememberIsForeground
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -422,11 +420,76 @@ private suspend fun MediaController.acknowledgedQueueEdit(action: String, args: 
         false
     }
 
-private class LyricSyncPollCursor {
-    var prevLive: Long = Long.MIN_VALUE
-    var prevWallNanos: Long = 0L
-    var lastTrackId: String? = null
-    var wasPlaying: Boolean = false
+/**
+ * Filters stale [StableSessionPlayer] position reads while playback is steady.
+ *
+ * On Media3 1.11 / large-buffer sinks, `currentPosition` can advance in 1.0–1.5 s
+ * steps separated by unchanged (`dLive == 0`) or tiny-twitch reads. Stamping a fresh
+ * `System.nanoTime()` onto an unchanged or barely-moving read makes [PlaybackPosition]
+ * look like playback stalled or slowed down. Transport transitions (pause, resume,
+ * track change, discontinuity/seek, backward jump) always report immediately.
+ */
+private class PlayingPositionFilter {
+    private var hasReported = false
+    private var lastReportedPosMs = 0L
+    private var lastReportedAtNanos = 0L
+    private var lastReportedPlaying = false
+    private var lastReportedSeeks = 0
+    private var lastReportedTrackId: String? = null
+
+    private var lastSeenPosMs = Long.MIN_VALUE
+
+    fun shouldReport(
+        posMs: Long,
+        playing: Boolean,
+        seeks: Int,
+        trackId: String?,
+        nowNanos: Long,
+    ): Boolean {
+        val force = !hasReported ||
+            !playing ||
+            !lastReportedPlaying ||
+            seeks != lastReportedSeeks ||
+            trackId != lastReportedTrackId ||
+            posMs < lastReportedPosMs
+
+        val prevSeenPos = lastSeenPosMs
+        lastSeenPosMs = posMs
+
+        if (force) {
+            record(posMs, playing, seeks, trackId, nowNanos)
+            return true
+        }
+
+        val deltaPos = posMs - lastReportedPosMs
+        if (deltaPos <= 0L) return false
+
+        val deltaWallMs = ((nowNanos - lastReportedAtNanos) / 1_000_000L).coerceAtLeast(1L)
+        val stepPos = if (prevSeenPos == Long.MIN_VALUE) deltaPos else posMs - prevSeenPos
+        // Pass healthy steady progress (>= 0.35x since last report, covering 0.5x..2.0x+),
+        // or a genuine wake step (>= 200 ms) such as the first audio wake after track priming.
+        val healthyOverall = deltaPos * 100L >= deltaWallMs * 35L
+        val realWakeStep = stepPos >= 200L
+        if (!healthyOverall && !realWakeStep) return false
+
+        record(posMs, playing, seeks, trackId, nowNanos)
+        return true
+    }
+
+    private fun record(
+        posMs: Long,
+        playing: Boolean,
+        seeks: Int,
+        trackId: String?,
+        nowNanos: Long,
+    ) {
+        hasReported = true
+        lastReportedPosMs = posMs
+        lastReportedAtNanos = nowNanos
+        lastReportedPlaying = playing
+        lastReportedSeeks = seeks
+        lastReportedTrackId = trackId
+    }
 }
 
 /** Mirrors the controller into Compose state, polling position while playing. */
@@ -435,9 +498,7 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
     val position = remember { PlaybackPosition() }
     var state by remember { mutableStateOf(PlayerState(position = position)) }
     val queueRefreshRevision = queueSnapshotRefreshRevision.longValue
-    val syncLog = remember(controller) { LyricSyncPollCursor() }
-    val foreground = rememberIsForeground()
-    val currentForeground by rememberUpdatedState(foreground)
+    val reportFilter = remember(controller) { PlayingPositionFilter() }
 
     DisposableEffect(controller, queueRefreshRevision) {
         val player = controller ?: return@DisposableEffect onDispose {}
@@ -504,40 +565,14 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             val playing = player.isPlaying
             val index = player.currentMediaItemIndex
             val (queueRepeat, queuePending) = queuePresentation(index)
-            val live = StableSessionPlayer.running?.currentPosition ?: player.currentPosition
-            val livePos = live.coerceAtLeast(0L)
-            position.report(livePos, isPlaying = playing)
-            val song = item?.toSong()
-            if (LyricSyncLogger.isEnabled()) {
-                val trackId = item?.mediaId
-                if (currentForeground && playing && trackId != null && trackId != syncLog.lastTrackId) {
-                    syncLog.lastTrackId = trackId
-                    syncLog.prevLive = Long.MIN_VALUE
-                    syncLog.prevWallNanos = 0L
-                    LyricSyncLogger.markSession(
-                        "TRACK",
-                        trackId,
-                        item?.mediaMetadata?.title?.toString()?.let { "title=\"$it\"" },
-                    )
-                }
-                if (currentForeground && (playing || syncLog.wasPlaying)) {
-                    val ctrlPos = player.currentPosition.coerceAtLeast(0L)
-                    val nowNanos = System.nanoTime()
-                    val dLive = if (syncLog.prevLive == Long.MIN_VALUE) 0L else livePos - syncLog.prevLive
-                    val dWall = if (syncLog.prevWallNanos == 0L) 0L else (nowNanos - syncLog.prevWallNanos) / 1_000_000L
-                    syncLog.prevLive = livePos
-                    syncLog.prevWallNanos = nowNanos
-                    LyricSyncLogger.log(
-                        "SYNC live=$livePos ctrl=$ctrlPos diff=${livePos - ctrlPos} dLive=$dLive dWall=$dWall play=$playing state=${player.playbackState} seeks=${position.seeks}"
-                    )
-                }
-                if (syncLog.wasPlaying && !playing) {
-                    LyricSyncLogger.flushNow()
-                }
-                syncLog.wasPlaying = playing
+            val livePos = (StableSessionPlayer.running?.currentPosition ?: player.currentPosition)
+                .coerceAtLeast(0L)
+            val nowNanos = System.nanoTime()
+            if (reportFilter.shouldReport(livePos, playing, position.seeks, item?.mediaId, nowNanos)) {
+                position.report(livePos, sampledAtNanos = nowNanos, isPlaying = playing)
             }
             state = state.copy(
-                song = song,
+                song = item?.toSong(),
                 isPlaying = playing,
                 durationMs = player.duration.coerceAtLeast(0L),
                 error = error,
@@ -595,11 +630,6 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 val reanchor = reason == Player.DISCONTINUITY_REASON_INTERNAL &&
                     newPosition.positionMs > oldPosition.positionMs
                 if (!reanchor) position.seeks++
-                if (LyricSyncLogger.isEnabled() && currentForeground) {
-                    LyricSyncLogger.log(
-                        "DISC reason=$reason old=${oldPosition.positionMs} new=${newPosition.positionMs} reanchor=$reanchor seeks=${position.seeks}"
-                    )
-                }
             }
             override fun onEvents(p: Player, events: Player.Events) {
                 if (authoritativeQueueChange) queueTierOverrides.clear()
@@ -642,28 +672,17 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
     // second to the media session for the whole time the phone was in a pocket.
     // Nothing is lost by stopping: `sync` above runs on the controller's own
     // events, and the first thing that happens on the way back is a fresh read.
+    val foreground = rememberIsForeground()
     LaunchedEffect(controller, state.isPlaying, foreground) {
-        if ((!state.isPlaying || !foreground) && LyricSyncLogger.isEnabled()) {
-            LyricSyncLogger.flushNow()
-            return@LaunchedEffect
-        }
         while (controller != null && state.isPlaying && foreground) {
             // The service's own reading when it runs here: in a car the session shows controllers
             // a steadied position, and this estimate drifted from the song with it.
             val livePos = (StableSessionPlayer.running?.currentPosition ?: controller.currentPosition)
                 .coerceAtLeast(0L)
-            val ctrlPos = controller.currentPosition.coerceAtLeast(0L)
             val playing = controller.isPlaying
-            position.report(livePos, isPlaying = playing)
-            if (LyricSyncLogger.isEnabled()) {
-                val nowNanos = System.nanoTime()
-                val dLive = if (syncLog.prevLive == Long.MIN_VALUE) 0L else livePos - syncLog.prevLive
-                val dWall = if (syncLog.prevWallNanos == 0L) 0L else (nowNanos - syncLog.prevWallNanos) / 1_000_000L
-                syncLog.prevLive = livePos
-                syncLog.prevWallNanos = nowNanos
-                LyricSyncLogger.log(
-                    "POLL live=$livePos ctrl=$ctrlPos diff=${livePos - ctrlPos} dLive=$dLive dWall=$dWall play=$playing seeks=${position.seeks}"
-                )
+            val nowNanos = System.nanoTime()
+            if (reportFilter.shouldReport(livePos, playing, position.seeks, controller.currentMediaItem?.mediaId, nowNanos)) {
+                position.report(livePos, sampledAtNanos = nowNanos, isPlaying = playing)
             }
             val duration = controller.duration.coerceAtLeast(0L)
             if (duration != state.durationMs) state = state.copy(durationMs = duration)
